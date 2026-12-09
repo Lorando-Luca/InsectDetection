@@ -37,7 +37,7 @@ FRAME_SHAPE = (1080, 1920)  # Default input frame resolution (height, width)
 # ==========================================
 BASE_OUTPUT_DIR = Path(__file__).resolve().parent / "ProcessedFrames"
 
-CLS_MODEL_NAME = "yolo11n_cls_main_combined"
+CLS_MODEL_NAME = "yolo11n_cls_insect_detect_cls_binary_specialized"
 CLS_MODEL_DIR = Path(__file__).resolve().parent / "DatesetPreparator" / "runs" / "classify" / CLS_MODEL_NAME
 CLS_WEIGHTS_PATH = CLS_MODEL_DIR / "weights" / "best.pt"
 # ==========================================
@@ -89,7 +89,7 @@ def parse_args() -> argparse.Namespace:
         type=str_to_bool,
         nargs="?",
         const=True,
-        default=False,
+        default=True,
         help="Save raw captured frames in camera thread before buffering: true/false (default: False)",
     )
     return parser.parse_args()

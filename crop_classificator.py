@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+import torchvision
 from torchvision import models, transforms
 from tqdm import tqdm
 from ultralytics import YOLO
@@ -19,18 +20,18 @@ CLS_RUNS_DIR = SCRIPT_DIR / "DatesetPreparator" / "runs" / "classify"
 
 # --- Default Trained Model Weights ---
 WEIGHTS_MAP = {
-    "yolo11": CLS_RUNS_DIR / "yolo11n_cls_main_combined" / "weights" / "best.pt",
-    "yolov8": CLS_RUNS_DIR / "yolov8n_cls_main_combined" / "weights" / "best.pt",
+    "yolo11": CLS_RUNS_DIR / "yolo11n_cls_insect_detect_cls_binary" / "weights" / "best.pt",
+    "yolov8": CLS_RUNS_DIR / "yolo11n_cls_insect_100" / "weights" / "best.pt",
     "mobilenetv2": CLS_RUNS_DIR / "mobilenetv2_cls_main_combined" / "weights" / "best.pt",
 }
 
 # --- Input & Output Directories ---
-CROPS_DIR = SCRIPT_DIR / "ProcessedFrames" / "Crops_Output"
-OUTPUT_DIR = SCRIPT_DIR / "ProcessedFrames" / "Classified_Crops_Output"
+CROPS_DIR = SCRIPT_DIR / "ProcessedFrames" / "Basic1" / "Crops_Output"
+OUTPUT_DIR = SCRIPT_DIR / "ProcessedFrames" / "Basic1" / "Classified_Crops_Output"
 
 # --- Inference Hyperparameters ---
-CLS_IMGSZ = 96
-BATCH_SIZE = 64
+CLS_IMGSZ = 128
+BATCH_SIZE = 128
 CONF_THRESHOLD = 0.50
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
@@ -48,6 +49,11 @@ def parse_args() -> argparse.Namespace:
         choices=["yolo11", "yolov8", "mobilenetv2", "all"],
         default="all",
         help="Model architecture(s) to run: 'yolo11', 'yolov8', 'mobilenetv2', or 'all' (default: all)",
+    )
+    parser.add_argument(
+        "--test",
+        action="store_true",
+        help="Run a quick CUDA, torchvision::nms, and YOLO dummy inference sanity check.",
     )
     return parser.parse_args()
 
@@ -238,6 +244,39 @@ def classify_crop_buffer(
 # ==========================================
 # 5. DEBUG FOLDER INFERENCE & EXPORT
 # ==========================================
+def run_yolo_cuda_test(
+    weights_path: str | Path = WEIGHTS_MAP["yolo11"],
+    imgsz: int = CLS_IMGSZ,
+) -> None:
+    """
+    Verifies PyTorch CUDA availability, torchvision::nms CUDA kernel support,
+    and YOLO model loading + dummy GPU inference warmup.
+    """
+    print("=" * 55)
+    print("RUNNING YOLO & CUDA SANITY TEST")
+    print("=" * 55)
+    print(f"PyTorch:     {torch.__version__} (CUDA: {torch.version.cuda})")
+    print(f"Torchvision: {torchvision.__version__}")
+    print(f"CUDA Avail:  {torch.cuda.is_available()}")
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available in this Python environment.")
+
+    # 1. Verify torchvision::nms CUDA kernel (triggers during Ultralytics AutoBackend warmup)
+    boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0]], device="cuda")
+    scores = torch.tensor([0.9], device="cuda")
+    nms_out = torchvision.ops.nms(boxes, scores, 0.5)
+    print(f"CUDA NMS:    OK ({nms_out.tolist()})")
+
+    # 2. Load YOLO model and run a single dummy frame through classify_crop_buffer
+    ctx = load_classifier(weights_path)
+    dummy_crop = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+    preds = classify_crop_buffer(ctx, [("dummy_test.png", dummy_crop)], imgsz=imgsz)
+
+    print(f"YOLO Infer:  OK -> {preds[0]['predicted_class']} ({preds[0]['confidence']:.4f})")
+    print("=" * 55)
+
+
 def run_inference_and_export(
     weights_path: str | Path,
     input_dir: str | Path = CROPS_DIR,
@@ -355,14 +394,18 @@ def run_inference_and_export(
 if __name__ == "__main__":
     args = parse_args()
 
-    models_to_run = list(WEIGHTS_MAP.keys()) if args.model == "all" else [args.model]
+    if args.test:
+        test_key = "yolo11" if args.model in ("all", "mobilenetv2") else args.model
+        run_yolo_cuda_test(weights_path=WEIGHTS_MAP[test_key], imgsz=CLS_IMGSZ)
+    else:
+        models_to_run = list(WEIGHTS_MAP.keys()) if args.model == "all" else [args.model]
 
-    for model_name in models_to_run:
-        run_inference_and_export(
-            weights_path=WEIGHTS_MAP[model_name],
-            input_dir=CROPS_DIR,
-            output_dir=OUTPUT_DIR / f"{model_name}_cls",
-            imgsz=CLS_IMGSZ,
-            batch_size=BATCH_SIZE,
-            conf_threshold=CONF_THRESHOLD,
-        )
+        for model_name in models_to_run:
+            run_inference_and_export(
+                weights_path=WEIGHTS_MAP[model_name],
+                input_dir=CROPS_DIR,
+                output_dir=OUTPUT_DIR / f"{model_name}_cls",
+                imgsz=CLS_IMGSZ,
+                batch_size=BATCH_SIZE,
+                conf_threshold=CONF_THRESHOLD,
+            )

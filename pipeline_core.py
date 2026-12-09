@@ -27,7 +27,7 @@ DEFAULT_DILATE_SIZE = 20
 MIN_CLUSTER_AREA = 250
 MERGE_DIST = 150
 MIN_BOX_SIZE = 128
-CROP_SIZE = 96
+CROP_SIZE = 128
 MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
 
 # ==========================================
@@ -249,11 +249,13 @@ def process_frame(
     min_cluster_area=MIN_CLUSTER_AREA,
     merge_dist=MERGE_DIST,
     min_box_size=MIN_BOX_SIZE,
+    crop_size=CROP_SIZE,
     max_coverage_pct=MAX_MASK_COVERAGE_PCT
 ):
     """
     Runs the 3-mode motion detection pipeline in-memory without saving any images.
-    Returns (result_frame, crops) where crops is a list of grayscale ROI numpy arrays.
+    Returns (result_frame, crops) where crops is a list of grayscale ROI numpy arrays
+    resized to (crop_size, crop_size).
     """
     raw_gray_prev = op_to_grayscale(frame_prev)
     raw_gray_curr = op_to_grayscale(frame_curr)
@@ -311,20 +313,28 @@ def process_frame(
         base_gray = raw_gray_curr if raw_gray_curr.shape[:2] == (orig_h, orig_w) else cv2.resize(raw_gray_curr, (orig_w, orig_h))
         result_frame = op_apply_mask_to_frame(base_gray, upscaled_final_mask)
 
-        crops = []
+        raw_crops = []
         for (startX, startY, endX, endY) in bboxes:
             sx = max(0, int(startX * scale_x))
             sy = max(0, int(startY * scale_y))
             ex = min(orig_w, int(endX * scale_x))
             ey = min(orig_h, int(endY * scale_y))
-            crops.append(base_gray[sy:ey, sx:ex])
+            raw_crops.append(base_gray[sy:ey, sx:ex])
     else:
         result_frame = op_apply_mask_to_frame(gray_curr, mask)
-        crops = [gray_curr[startY:endY, startX:endX] for (startX, startY, endX, endY) in bboxes]
+        raw_crops = [gray_curr[startY:endY, startX:endX] for (startX, startY, endX, endY) in bboxes]
+
+    # Resize every valid crop to (crop_size, crop_size) before returning
+    crops = []
+    for crop in raw_crops:
+        if crop.size == 0:
+            continue
+        if crop_size is not None and crop_size > 0:
+            interp = cv2.INTER_AREA if (crop.shape[0] > crop_size or crop.shape[1] > crop_size) else cv2.INTER_LINEAR
+            crop = cv2.resize(crop, (crop_size, crop_size), interpolation=interp)
+        crops.append(crop)
 
     return result_frame, crops
-
-
 # ==========================================
 # TEST FUNCTION
 # ==========================================
