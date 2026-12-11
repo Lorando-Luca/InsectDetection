@@ -210,7 +210,7 @@ def save_pipeline_report(
     params,
     csv_filename="benchmark_results.csv"
 ):
-    """Appends a benchmark row (parm, time, box) to a dedicated CSV file."""
+    """Appends the average end-to-end time (image loading through crop saving)."""
     os.makedirs(output_dir, exist_ok=True)
     csv_path = os.path.join(output_dir, csv_filename)
 
@@ -224,7 +224,7 @@ def save_pipeline_report(
             writer.writerow(["parm", "time", "box"])
         writer.writerow([parm_str, f"{avg_time_ms:.4f}", num_boxes])
 
-    print(f"Appended result to CSV: '{csv_path}' -> time={avg_time_ms:.4f} ms, box={num_boxes}")
+    print(f"Appended end-to-end result to CSV: '{csv_path}' -> time={avg_time_ms:.4f} ms, box={num_boxes}")
     return csv_path
 
 
@@ -234,6 +234,41 @@ def op_erosion_dilation(binary_mask, kernel_size=10):
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
         return cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
     return binary_mask
+
+
+def extract_crops_from_source(source, bboxes, proc_shape, crop_size=None, return_boxes=False):
+    """Extract crops by mapping processing-space boxes onto ``source``.
+
+    ``source`` may be grayscale (H, W) or color (H, W, C). Set ``crop_size``
+    to a positive integer to resize each crop; use None to preserve its native
+    dimensions.
+    """
+    src_h, src_w = source.shape[:2]
+    proc_h, proc_w = proc_shape[:2]
+    scale_x = src_w / proc_w
+    scale_y = src_h / proc_h
+
+    crops = []
+    crop_boxes = []
+    for (startX, startY, endX, endY) in bboxes:
+        sx = max(0, int(round(startX * scale_x)))
+        sy = max(0, int(round(startY * scale_y)))
+        ex = min(src_w, int(round(endX * scale_x)))
+        ey = min(src_h, int(round(endY * scale_y)))
+
+        crop = source[sy:ey, sx:ex]
+        if crop.size == 0:
+            continue
+
+        if crop_size is not None and crop_size > 0:
+            interp = cv2.INTER_AREA if (crop.shape[0] > crop_size or crop.shape[1] > crop_size) else cv2.INTER_LINEAR
+            crop = cv2.resize(crop, (crop_size, crop_size), interpolation=interp)
+        crops.append(crop)
+        # Coordinates are in the source image's pixel space (not downscaled
+        # processing-mask coordinates) and use end-exclusive slice bounds.
+        crop_boxes.append((sx, sy, ex, ey))
+
+    return (crops, crop_boxes) if return_boxes else crops
 
 
 # ==========================================
@@ -249,13 +284,24 @@ def process_frame(
     min_cluster_area=MIN_CLUSTER_AREA,
     merge_dist=MERGE_DIST,
     min_box_size=MIN_BOX_SIZE,
-    crop_size=CROP_SIZE,
-    max_coverage_pct=MAX_MASK_COVERAGE_PCT
+    crop_size=None,
+    max_coverage_pct=MAX_MASK_COVERAGE_PCT,
+    save_raw=True,
+    save_rgb=True,
+    return_crop_boxes=False,
 ):
     """
-    Runs the 3-mode motion detection pipeline in-memory without saving any images.
-    Returns (result_frame, crops) where crops is a list of grayscale ROI numpy arrays
-    resized to (crop_size, crop_size).
+    Runs detection only on blurred, downscaled grayscale frames and returns
+    ``(result_frame, crops)``.
+
+    Args:
+        save_raw (bool): If True, apply the final mask to the original-resolution
+            current frame and extract crops at original resolution. If False,
+            use the already-blurred/downscaled processing frame for output.
+        save_rgb (bool): If True, preserve color output. If False, save the
+            masked frame and crops as single-channel grayscale.
+        crop_size (int | None): Optional crop resize. Use None to preserve the
+            crop's native dimensions (including full resolution with save_raw=True).
     """
     raw_gray_prev = op_to_grayscale(frame_prev)
     raw_gray_curr = op_to_grayscale(frame_curr)
@@ -268,7 +314,7 @@ def process_frame(
     target_shape = gray_curr.shape[:2]
     total_target_pixels = target_shape[0] * target_shape[1]
 
-    # Motion Likelihood
+    # Motion Likelihood (grayscale)
     likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
 
     # Initial threshold
@@ -288,7 +334,7 @@ def process_frame(
         _, mask = cv2.threshold(likelihood, HIGH_MODE_THRESHOLD, 255, cv2.THRESH_BINARY)
 
     if cv2.countNonZero(mask) == 0:
-        return None, []
+        return (None, [], []) if return_crop_boxes else (None, [])
 
     # Op B & C: Erosion & Dilation
     mask = op_erosion(mask, erode_size=erode_size)
@@ -303,37 +349,46 @@ def process_frame(
         dilate_size=dilate_size
     )
 
-    # Scale outputs to orig_shape if specified and different from processing shape
-    if orig_shape is not None and orig_shape[:2] != target_shape:
-        orig_h, orig_w = orig_shape[:2]
-        scale_x = orig_w / target_shape[1]
-        scale_y = orig_h / target_shape[0]
-
-        upscaled_final_mask = cv2.resize(mask, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
-        base_gray = raw_gray_curr if raw_gray_curr.shape[:2] == (orig_h, orig_w) else cv2.resize(raw_gray_curr, (orig_w, orig_h))
-        result_frame = op_apply_mask_to_frame(base_gray, upscaled_final_mask)
-
-        raw_crops = []
-        for (startX, startY, endX, endY) in bboxes:
-            sx = max(0, int(startX * scale_x))
-            sy = max(0, int(startY * scale_y))
-            ex = min(orig_w, int(endX * scale_x))
-            ey = min(orig_h, int(endY * scale_y))
-            raw_crops.append(base_gray[sy:ey, sx:ex])
+    # Output preparation is deliberately deferred until after detection.
+    # Detection above always uses the blurred/downscaled grayscale frames.
+    if save_raw:
+        if save_rgb:
+            output_source = frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR)
+        else:
+            output_source = raw_gray_curr
     else:
-        result_frame = op_apply_mask_to_frame(gray_curr, mask)
-        raw_crops = [gray_curr[startY:endY, startX:endX] for (startX, startY, endX, endY) in bboxes]
+        if save_rgb:
+            output_source = cv2.resize(
+                frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR),
+                (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR
+            )
+        else:
+            # Reuse the processing grayscale frame: no extra conversion or resize.
+            output_source = gray_curr
 
-    # Resize every valid crop to (crop_size, crop_size) before returning
-    crops = []
-    for crop in raw_crops:
-        if crop.size == 0:
-            continue
-        if crop_size is not None and crop_size > 0:
-            interp = cv2.INTER_AREA if (crop.shape[0] > crop_size or crop.shape[1] > crop_size) else cv2.INTER_LINEAR
-            crop = cv2.resize(crop, (crop_size, crop_size), interpolation=interp)
-        crops.append(crop)
+    source_h, source_w = output_source.shape[:2]
+    if (source_h, source_w) == target_shape:
+        output_mask = mask
+    else:
+        output_mask = cv2.resize(mask, (source_w, source_h), interpolation=cv2.INTER_NEAREST)
 
+    if output_source.ndim == 2:
+        result_frame = cv2.bitwise_and(output_source, output_source, mask=output_mask)
+    else:
+        result_frame = cv2.bitwise_and(output_source, output_source, mask=output_mask)
+
+    crops_result = extract_crops_from_source(
+        source=output_source,
+        bboxes=bboxes,
+        proc_shape=target_shape,
+        crop_size=crop_size,
+        return_boxes=return_crop_boxes,
+    )
+    if return_crop_boxes:
+        crops, crop_boxes = crops_result
+        return result_frame, crops, crop_boxes
+
+    crops = crops_result
     return result_frame, crops
 # ==========================================
 # TEST FUNCTION
@@ -374,7 +429,9 @@ def run_pipeline_test(
     min_cluster_area=MIN_CLUSTER_AREA,
     merge_dist=MERGE_DIST,
     min_box_size=MIN_BOX_SIZE,
-    crop_size=CROP_SIZE
+    crop_size=None,
+    save_raw=True,
+    save_rgb=True,
 ):
     os.makedirs(output_dir, exist_ok=True)
     run_img_dir = os.path.join(output_dir, f"area_{min_cluster_area}_dilate_{dilate_size}")
@@ -394,14 +451,20 @@ def run_pipeline_test(
 
     print(f"Found frames: {frame_files[:3]}")
 
-    frame_prev = cv2.imread(os.path.join(input_dir, frame_files[0]), cv2.IMREAD_GRAYSCALE)
-    frame_curr = cv2.imread(os.path.join(input_dir, frame_files[1]), cv2.IMREAD_GRAYSCALE)
-    frame_next = cv2.imread(os.path.join(input_dir, frame_files[2]), cv2.IMREAD_GRAYSCALE)
+    # Read the three input frames inside each timed iteration so the benchmark
+    # measures the complete cycle, including disk image loading.
+    frame_paths = [os.path.join(input_dir, name) for name in frame_files[:3]]
+    crop_output_dir = os.path.join(output_dir, "crops")
+    os.makedirs(crop_output_dir, exist_ok=True)
 
-    print(f"Starting 3-mode pipeline test execution ({num_runs} run(s))...")
-    inference_times_ms = []
+    print(
+        f"Starting 3-mode pipeline test execution ({num_runs} run(s), "
+        f"save_raw={save_raw}, save_rgb={save_rgb})..."
+    )
+    total_times_ms = []
     result_frame = None
     bboxes = []
+    crops = []
     coverage_pct = 0.0
     mode = "NONE"
     active_threshold = low_mode_threshold
@@ -410,12 +473,23 @@ def run_pipeline_test(
 
     for run_idx in range(num_runs):
         capture_this_run = save_intermediate and (run_idx == 0)
+        # End-to-end timing starts before loading the input images.
         start_time = time.perf_counter()
 
-        # 1. Pre-processing
-        gray_prev = op_blur_and_downscale(op_to_grayscale(frame_prev), blur_size, downscale_ratio)
-        gray_curr = op_blur_and_downscale(op_to_grayscale(frame_curr), blur_size, downscale_ratio)
-        gray_next = op_blur_and_downscale(op_to_grayscale(frame_next), blur_size, downscale_ratio)
+        frame_prev, frame_curr, frame_next = [
+            cv2.imread(path, cv2.IMREAD_COLOR) for path in frame_paths
+        ]
+        if any(frame is None for frame in (frame_prev, frame_curr, frame_next)):
+            raise IOError(f"Failed to read one or more input frames: {frame_paths}")
+
+        # 1. Pre-processing (grayscale for detection math)
+        raw_gray_prev = op_to_grayscale(frame_prev)
+        raw_gray_curr = op_to_grayscale(frame_curr)
+        raw_gray_next = op_to_grayscale(frame_next)
+
+        gray_prev = op_blur_and_downscale(raw_gray_prev, blur_size, downscale_ratio)
+        gray_curr = op_blur_and_downscale(raw_gray_curr, blur_size, downscale_ratio)
+        gray_next = op_blur_and_downscale(raw_gray_next, blur_size, downscale_ratio)
         target_shape = gray_curr.shape[:2]
         total_target_pixels = target_shape[0] * target_shape[1]
 
@@ -447,10 +521,6 @@ def run_pipeline_test(
         eroded_mask_copy = mask.copy()
         mask = op_dilation(mask, dilate_size=dilate_size)
 
-        #Erison and Dilation simultanoesly
-        #mask = op_erosion_dilation(mask, kernel_size=5)
-        #eroded_mask_copy = mask.copy()
-
         # 4. Cluster blobs and draw bounding boxes
         mask, debug_mask, bboxes = op_cluster_and_box_mask(
             mask,
@@ -460,12 +530,46 @@ def run_pipeline_test(
             dilate_size=dilate_size
         )
 
-        # 5. Apply final mask to frame
-        result_frame = op_apply_mask_to_frame(gray_curr, mask)
+        # 5. Prepare output only after detection/mask generation is complete.
+        if save_raw:
+            if save_rgb:
+                output_source = frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR)
+            else:
+                output_source = raw_gray_curr
+        else:
+            output_source = (
+                cv2.resize(
+                    frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR),
+                    (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR
+                )
+                if save_rgb else gray_curr
+            )
 
-        end_time = time.perf_counter()
-        run_time_ms = (end_time - start_time) * 1000.0
-        inference_times_ms.append(run_time_ms)
+        source_h, source_w = output_source.shape[:2]
+        output_mask = (
+            mask if (source_h, source_w) == target_shape
+            else cv2.resize(mask, (source_w, source_h), interpolation=cv2.INTER_NEAREST)
+        )
+        result_frame = cv2.bitwise_and(output_source, output_source, mask=output_mask)
+        crops = extract_crops_from_source(
+            source=output_source,
+            bboxes=bboxes,
+            proc_shape=target_shape,
+            crop_size=crop_size
+        )
+
+        # Save every run's crops to uniquely named files. Crop disk writes are
+        # deliberately included in the end-to-end benchmark.
+        for crop_idx, crop in enumerate(crops):
+            crop_path = os.path.join(
+                crop_output_dir, f"run_{run_idx:04d}_crop_{crop_idx:03d}.png"
+            )
+            if not cv2.imwrite(crop_path, crop):
+                raise IOError(f"Failed to save crop: {crop_path}")
+
+        # End-to-end timing ends only after all crops have been written.
+        run_time_ms = (time.perf_counter() - start_time) * 1000.0
+        total_times_ms.append(run_time_ms)
 
         if capture_this_run:
             saved_stages = {
@@ -474,7 +578,9 @@ def run_pipeline_test(
                 "eroded_mask": eroded_mask_copy,
                 "debug_mask": debug_mask,
                 "result_frame": result_frame.copy(),
-                "bboxes": list(bboxes)
+                "bboxes": list(bboxes),
+                "proc_shape": target_shape,
+                "crops": [c.copy() for c in crops]
             }
 
     # --- WRITE INTERMEDIATE & FINAL IMAGES OUTSIDE TIMING ---
@@ -499,14 +605,28 @@ def run_pipeline_test(
 
         cv2.imwrite(os.path.join(run_img_dir, "04_dilated_centroids.png"), saved_stages["debug_mask"])
 
-        vis_result = cv2.cvtColor(saved_stages["result_frame"], cv2.COLOR_GRAY2BGR)
+        # saved_stages["result_frame"] is already 3-channel color
+        vis_result = saved_stages["result_frame"].copy()
+        res_h, res_w = vis_result.shape[:2]
+        proc_h, proc_w = saved_stages["proc_shape"]
+        sx_vis, sy_vis = res_w / proc_w, res_h / proc_h
+
         for (startX, startY, endX, endY) in saved_stages["bboxes"]:
-            cv2.rectangle(vis_result, (startX, startY), (endX, endY), (0, 0, 255), 2)
+            cv2.rectangle(
+                vis_result,
+                (int(round(startX * sx_vis)), int(round(startY * sy_vis))),
+                (int(round(endX * sx_vis)), int(round(endY * sy_vis))),
+                (0, 0, 255),
+                2
+            )
         cv2.imwrite(os.path.join(run_img_dir, "05_final_result.png"), vis_result)
 
-    avg_inference_ms = sum(inference_times_ms) / len(inference_times_ms)
+    avg_total_ms = sum(total_times_ms) / len(total_times_ms) if total_times_ms else 0.0
     print(f"Coverage: {coverage_pct:.4f}% -> Mode: {mode}")
-    print(f"--> Average Inference Time ({num_runs} runs): {avg_inference_ms:.2f} ms")
+    print(
+        f"--> Average End-to-End Time ({num_runs} runs, image loading + processing + crop saving): "
+        f"{avg_total_ms:.2f} ms"
+    )
 
     params_used = {
         "LOW_COVERAGE_PCT": low_coverage_pct,
@@ -523,18 +643,19 @@ def run_pipeline_test(
         "MIN_CLUSTER_AREA": min_cluster_area,
         "MERGE_DIST": merge_dist,
         "MIN_BOX_SIZE": min_box_size,
-        "CROP_SIZE": crop_size
+        "CROP_SIZE": crop_size,
+        "SAVE_RAW": save_raw,
+        "SAVE_RGB": save_rgb,
     }
 
     save_pipeline_report(
         output_dir=output_dir,
-        inference_times_ms=inference_times_ms,
+        inference_times_ms=total_times_ms,
         num_boxes=len(bboxes),
         params=params_used
     )
 
     return result_frame
-
 
 # ==========================================
 # MAIN EXECUTION
@@ -543,4 +664,4 @@ if __name__ == "__main__":
     INPUT_DIR = os.path.join("PipelineTest", "TestFrames")
     OUTPUT_DIR = os.path.join("PipelineTest", "PipelineTestRes")
 
-    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, save_intermediate=True)
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, save_intermediate=0, save_raw=1, save_rgb=1)

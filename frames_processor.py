@@ -14,7 +14,8 @@ OUTPUT_DIR = os.path.join(PROCESSED_FRAMES_DIR, "ProcessedFrame_Output")
 DISCARDED_DIR = os.path.join(PROCESSED_FRAMES_DIR, "DiscardedFrames_Output")
 CROPS_DIR = os.path.join(PROCESSED_FRAMES_DIR, "Crops_Output")
 
-PIPELINE_NAME = "3-Frame Batch (no green after threshold)"
+SAVE_RAW = True
+SAVE_RGB = True
 
 DEFAULT_BLUR_SIZE = 5
 DEFAULT_DOWNSCALE_RATIO = 0.75
@@ -99,8 +100,10 @@ def process_frames_only(input_dir: str, out_dir: str, discard_dir: str, yolo_cro
             threshold=DEFAULT_THRESHOLD,
             min_cluster_area=MIN_CLUSTER_AREA,
             merge_dist=MERGE_DIST,
-            min_box_size=MIN_BOX_SIZE
-        )
+            min_box_size=MIN_BOX_SIZE,
+            save_raw=SAVE_RAW,
+            save_rgb=SAVE_RGB
+        ) 
 
         if result_frame is None:
             counts["discard_none"] += 1

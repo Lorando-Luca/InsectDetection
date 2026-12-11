@@ -636,7 +636,7 @@ def test_classifier(
 
     pos_idx = _resolve_positive_index(class_names, positive_label)
     pos_class_name = class_names[pos_idx]
-    print(f"Architecture: {arch_label} | Dataset: {dataset_dir.name} | Classes: {class_names} (pos='{pos_class_name}')")
+    print(f"Architecture: {arch_label} | Dataset: {dataset_dir.name} | Classes: {len(class_names)} (pos='{pos_class_name}')")
 
     image_paths, y_true_arr, pos_folder = _collect_eval_samples(eval_dir, pos_class_name, positive_label)
     print(f"Running evaluation on {len(image_paths):,} '{eval_split}' images...")

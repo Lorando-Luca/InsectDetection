@@ -15,7 +15,7 @@ from test_models import (
 
 
 # ==========================================
-# 1. GLOBAL CONFIGURATION & PATHS
+# 1. GLOBAL CONFIGURATION & PATHS (RGB)
 # ==========================================
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_RUNS_DIR = SCRIPT_DIR / "runs"
@@ -24,17 +24,18 @@ settings.update({
     "runs_dir": str(PROJECT_RUNS_DIR),
 })
 
-COMBINED_BINARY_DIR = PROCESSED_BASE_DIR / "combined_cls_binary"
+COLOR_TAG = "rgb"
+COMBINED_BINARY_DIR = PROCESSED_BASE_DIR / f"combined_cls_binary_{COLOR_TAG}"
 
 ALL_SOURCE_DIRS = [
-    PROCESSED_BASE_DIR / "ecostack_cls_binary",
-    PROCESSED_BASE_DIR / "honeybee_lambsear_cls_binary",
-    PROCESSED_BASE_DIR / "honeybee_scaevola_cls_binary",
-    PROCESSED_BASE_DIR / "spatial_monitoring_cls_binary",
-    PROCESSED_BASE_DIR / "insect_detect_cls_binary",
+    PROCESSED_BASE_DIR / f"ecostack_cls_binary_{COLOR_TAG}",
+    PROCESSED_BASE_DIR / f"honeybee_lambsear_cls_binary_{COLOR_TAG}",
+    PROCESSED_BASE_DIR / f"honeybee_scaevola_cls_binary_{COLOR_TAG}",
+    PROCESSED_BASE_DIR / f"spatial_monitoring_cls_binary_{COLOR_TAG}",
+    PROCESSED_BASE_DIR / f"insect_detect_cls_binary_{COLOR_TAG}",
 ]
 
-DEFAULT_YOLO_WEIGHTS = "yolo11n-cls.pt"
+MODEL_VARIANTS = ("yolo11n-cls.pt", "yolo11s-cls.pt")
 DEFAULT_YOLO_MAIN_EPOCHS = 80
 DEFAULT_YOLO_IMG_SIZE = 128
 DEFAULT_YOLO_BATCH_SIZE = 256
@@ -45,13 +46,19 @@ DEFAULT_YOLO_BATCH_SIZE = 256
 # ==========================================
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Pre-train and train the YOLO11n classification model for insect detection."
+        description="Train YOLO11n-cls and YOLO11s-cls RGB classification models for insect detection."
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=list(MODEL_VARIANTS),
+        help="Model weights/variants to train in sequence (default: yolo11n-cls.pt yolo11s-cls.pt).",
     )
     parser.add_argument(
         "--pretrain-dataset",
         type=Path,
         default=None,
-        help="Optional multi-class dataset used for pre-training before binary classification training.",
+        help="Optional multi-class RGB dataset used for pre-training before binary classification training.",
     )
     parser.add_argument(
         "--pretrain-epochs",
@@ -60,16 +67,15 @@ def parse_args() -> argparse.Namespace:
         help="Epochs for multi-class pre-training when --pretrain-dataset is set (default: 100).",
     )
     parser.add_argument(
-        "--weights",
-        type=str,
-        default=None,
-        help="Optional YOLO classification checkpoint (.pt) used to initialize training. When supplied, pre-training is skipped.",
+        "--skip-pretrain",
+        action="store_true",
+        help="Skip Stage 0 multi-class pre-training even when --pretrain-dataset is supplied.",
     )
     parser.add_argument(
         "--dataset",
         type=Path,
         default=COMBINED_BINARY_DIR,
-        help=f"Primary binary dataset directory for training (default: {COMBINED_BINARY_DIR})",
+        help=f"Primary binary RGB dataset directory for training (default: {COMBINED_BINARY_DIR})",
     )
     parser.add_argument(
         "--main-epochs",
@@ -95,6 +101,12 @@ def parse_args() -> argparse.Namespace:
 # ==========================================
 # 3. SHARED UTILITIES
 # ==========================================
+def _model_tag(model_source: str | Path) -> str:
+    stem = Path(str(model_source)).stem
+    stem = stem.replace("-cls", "").replace(".pt", "").strip()
+    return stem or "yolo11"
+
+
 def verify_datasets_exist(dataset_dirs: list[Path]) -> None:
     missing = [
         d for d in dataset_dirs
@@ -123,7 +135,10 @@ def train_yolo_classifier(
     freeze: int | list[int] | None = None,
     flipud: float = 0.5,
     fliplr: float = 0.5,
-    run_name: str = "yolo11n_cls",
+    hsv_h: float = 0.015,
+    hsv_s: float = 0.5,
+    hsv_v: float = 0.4,
+    run_name: str = "yolo11n_cls_rgb",
 ) -> Path:
     if Path(model_source).is_dir():
         model_source = Path(model_source) / "weights" / "best.pt"
@@ -184,7 +199,7 @@ def train_yolo_classifier(
         model.add_callback("on_fit_epoch_end", on_fit_epoch_end)
 
     print(
-        f"\n--- STARTING YOLO TRAINING ({run_name} | dataset={dataset_dir.name} | source={model_source} "
+        f"\n--- STARTING YOLO RGB TRAINING ({run_name} | dataset={dataset_dir.name} | source={model_source} "
         f"| epochs={epochs} | imgsz={imgsz} | batch={batch} | lr0={lr0} | dropout={dropout}) ---"
     )
     model.train(
@@ -207,9 +222,9 @@ def train_yolo_classifier(
         scale=0.25,
         translate=0.1,
         erasing=erasing,
-        hsv_h=0.0,
-        hsv_s=0.0,
-        hsv_v=0.4,
+        hsv_h=hsv_h,
+        hsv_s=hsv_s,
+        hsv_v=hsv_v,
         patience=patience,
         workers=4,
         seed=DEFAULT_SEED,
@@ -219,77 +234,89 @@ def train_yolo_classifier(
     )
 
     best_weights = run_dir / "weights" / "best.pt"
-    print(f"\nYOLO training complete. Best weights saved at: {best_weights}")
+    print(f"\nYOLO RGB training complete. Best weights saved at: {best_weights}")
     return best_weights
 
 
-def run_yolo_pipeline(args: argparse.Namespace) -> dict[str, Path]:
-    """Run main binary training (default: combined_cls_binary), with optional pre-training."""
-    model_source = args.weights or "yolo11n-cls.yaml"
-    init_source = Path(args.weights) if args.weights else Path("yolo11n-cls.yaml")
+def run_yolo_pipeline(args: argparse.Namespace) -> dict[str, dict[str, Path]]:
+    """Runs binary RGB training for both YOLO11n-cls and YOLO11s-cls (with optional pretraining)."""
+    requested_models = args.models if args.models else list(MODEL_VARIANTS)
+    eval_dirs = list(dict.fromkeys([args.dataset, *ALL_SOURCE_DIRS]))
+    results: dict[str, dict[str, Path]] = {}
 
-    if args.pretrain_dataset is not None and args.weights is None:
+    for raw_model in requested_models:
+        tag = _model_tag(raw_model)
+        model_source: str | Path = raw_model
+        init_source = Path(str(raw_model))
+
+        if args.pretrain_dataset is not None and not args.skip_pretrain:
+            print("\n==========================================")
+            print(
+                f"STAGE 0 ({tag.upper()}): YOLO11-CLS RGB PRE-TRAINING ON "
+                f"{args.pretrain_dataset.name} ({args.pretrain_epochs} EPOCHS)"
+            )
+            print("==========================================")
+            pretrain_weights = train_yolo_classifier(
+                dataset_dir=args.pretrain_dataset,
+                model_source=model_source,
+                task="multiclass",
+                epochs=args.pretrain_epochs,
+                imgsz=args.imgsz,
+                batch=args.batch,
+                dropout=0.2,
+                lr0=0.0005,
+                run_name=f"{tag}_cls_pretrain_{args.pretrain_dataset.name}",
+            )
+            model_source = str(pretrain_weights)
+            init_source = pretrain_weights
+
         print("\n==========================================")
         print(
-            f"STAGE 0: YOLO11N-CLS PRE-TRAINING ON "
-            f"{args.pretrain_dataset.name} ({args.pretrain_epochs} EPOCHS)"
+            f"MAIN TRAINING ({tag.upper()}): YOLO11-CLS RGB BINARY ON "
+            f"{args.dataset.name} ({args.main_epochs} EPOCHS)"
         )
         print("==========================================")
-        pretrain_weights = train_yolo_classifier(
-            dataset_dir=args.pretrain_dataset,
+        final_weights = train_yolo_classifier(
+            dataset_dir=args.dataset,
             model_source=model_source,
-            task="multiclass",
-            epochs=args.pretrain_epochs,
+            task="binary",
+            epochs=args.main_epochs,
             imgsz=args.imgsz,
             batch=args.batch,
             dropout=0.2,
             lr0=0.0005,
-            run_name=f"yolo11n_cls_pretrain_{args.pretrain_dataset.name}",
+            run_name=f"{tag}_cls_{args.dataset.name}",
         )
-        model_source = str(pretrain_weights)
-        init_source = pretrain_weights
 
-    print("\n==========================================")
-    print(f"MAIN TRAINING: YOLO11N-CLS BINARY ON {args.dataset.name} ({args.main_epochs} EPOCHS)")
-    print("==========================================")
-    final_weights = train_yolo_classifier(
-        dataset_dir=args.dataset,
-        model_source=model_source,
-        task="binary",
-        epochs=args.main_epochs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-        dropout=0.2,
-        lr0=0.0005,
-        run_name=f"yolo11n_cls_{args.dataset.name}",
-    )
+        evaluate_per_source(
+            checkpoint_path=final_weights,
+            source_dirs=eval_dirs,
+            imgsz=args.imgsz,
+            batch=args.batch,
+        )
 
-    # Shared Final Evaluation Across Available Prepared Datasets
-    eval_dirs = list(dict.fromkeys([args.dataset, *ALL_SOURCE_DIRS]))
-    evaluate_per_source(
-        checkpoint_path=final_weights,
-        source_dirs=eval_dirs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-    )
+        results[tag] = {
+            "init_source": init_source,
+            "final_weights": final_weights,
+        }
 
-    return {
-        "init_source": init_source,
-        "final_weights": final_weights,
-    }
+    return results
 
 
 # ==========================================
-# 4. MAIN: BINARY TRAINING (WITH OPTIONAL PRE-TRAINING)
+# 4. MAIN: TWO-MODEL RGB TRAINING (n AND s)
 # ==========================================
 if __name__ == "__main__":
     # Usage:
-    #   Basic (binary only):   python train_yolo.py
-    #   With pre-training:     python train_yolo.py --pretrain-dataset Processed_dataset/inat_pretrain_cls_multiclass
+    #   Train both yolo11n-cls and yolo11s-cls on RGB dataset:
+    #     python train_yolo.py
+    #   Train only one variant:
+    #     python train_yolo.py --models yolo11n-cls.pt
+    #     python train_yolo.py --models yolo11s-cls.pt
     args = parse_args()
 
     required_datasets = [args.dataset]
-    if args.pretrain_dataset is not None and args.weights is None:
+    if args.pretrain_dataset is not None and not args.skip_pretrain:
         required_datasets.append(args.pretrain_dataset)
 
     verify_datasets_exist(required_datasets)
@@ -297,7 +324,8 @@ if __name__ == "__main__":
     saved_weights = run_yolo_pipeline(args)
 
     print("\n==========================================")
-    print("YOLO11N-CLS PIPELINE FINISHED!")
+    print("YOLO11N-CLS & YOLO11S-CLS RGB PIPELINE FINISHED!")
     print("==========================================")
-    print(f"  Init source:   {saved_weights['init_source']}")
-    print(f"  Final weights: {saved_weights['final_weights']}")
+    for tag, info in saved_weights.items():
+        print(f"  [{tag.upper()}] Init source:   {info['init_source']}")
+        print(f"  [{tag.upper()}] Final weights: {info['final_weights']}")

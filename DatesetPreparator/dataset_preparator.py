@@ -1,3 +1,4 @@
+import math
 import os
 import random
 import re
@@ -24,11 +25,8 @@ KNOWN_DATASET_PREFIXES = (
     "honeybee_lambsear",
     "honeybee_scaevola",
     "spatial_monitoring",
-    "ami",
 )
-
-INAT_INSECT_TOKEN = "_Animalia_Arthropoda_Insecta_"
-INAT_PLANT_TOKEN = "_Plantae_"
+COMBINED_PREFIXES = tuple(p for p in KNOWN_DATASET_PREFIXES if p != "inat")
 
 
 # ==========================================
@@ -88,7 +86,7 @@ def _fast_count_images(folder: Path) -> int:
 
 def count_cls_datasets(
     target: dict[str, Path] | Path | str,
-    prefixes: tuple[str, ...] | list[str] = KNOWN_DATASET_PREFIXES,
+    prefixes: tuple[str, ...] | list[str] = COMBINED_PREFIXES,
     splits: tuple[str, ...] = ("train", "val", "test"),
     positive_label: str = "positive",
     negative_label: str = "negative",
@@ -136,7 +134,7 @@ def count_cls_datasets(
                         name_lower = entry.name.lower()
                         matched_prefix = next(
                             (p for p in sorted_prefixes if name_lower.startswith(f"{p.lower()}_")),
-                            "other",
+                            "combined",
                         )
                         if matched_prefix not in row_order:
                             row_order.append(matched_prefix)
@@ -192,136 +190,18 @@ def count_cls_datasets(
 
 
 # ==========================================
-# 3. INATURALIST CLASSIFICATION PREPARATION
+# 3. TILING & GEOMETRY HELPERS (YOLO & VOC)
 # ==========================================
-def prepare_inat_insect_vs_plant(
-    src_dir: Path | str,
-    dst_dir: Path | str,
-    val_ratio: float = 0.16,
-    test_ratio: float = 0.0,
-    balance_classes: bool = True,
-    grayscale: bool = False,
-    center_crop: bool = False,
-    seed: int = DEFAULT_SEED,
-) -> Path:
-    src_root = Path(src_dir)
-    dst_root = Path(dst_dir)
-
-    if not src_root.exists():
-        raise FileNotFoundError(f"Source directory not found: {src_root}")
-
-    if dst_root.exists():
-        print(f"[SKIP] Output folder already exists: {dst_root}\nDelete it manually if you want to rebuild.")
-        return dst_root
-
-    rng = random.Random(seed)
-    class_folders = sorted([d for d in src_root.iterdir() if d.is_dir()])
-
-    insect_folders = 0
-    plant_folders = 0
-    ignored_folders = 0
-
-    splits: dict[str, dict[str, list[Path]]] = {
-        "train": {"positive": [], "negative": []},
-        "val": {"positive": [], "negative": []},
-        "test": {"positive": [], "negative": []},
-    }
-
-    for folder in tqdm(class_folders, desc="Filtering taxa folders", unit="folder"):
-        name = folder.name
-
-        if INAT_INSECT_TOKEN in name:
-            label = "positive"
-            insect_folders += 1
-        elif INAT_PLANT_TOKEN in name:
-            label = "negative"
-            plant_folders += 1
-        else:
-            # Skips non-insect animals (e.g. Annelida, Chordata, Mollusca), Fungi, etc.
-            ignored_folders += 1
-            continue
-
-        images = sorted(
-            p for p in folder.iterdir()
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-        )
-        if not images:
-            continue
-
-        rng.shuffle(images)
-        total = len(images)
-        n_test = int(round(total * test_ratio)) if test_ratio > 0 else 0
-        n_val = int(round(total * val_ratio)) if val_ratio > 0 else 0
-
-        if val_ratio > 0 and n_val == 0 and total >= 2:
-            n_val = 1
-        if test_ratio > 0 and n_test == 0 and (total - n_val) >= 2:
-            n_test = 1
-        if (n_val + n_test) >= total:
-            n_val = max(0, min(n_val, total - 1))
-            n_test = max(0, min(n_test, total - 1 - n_val))
-
-        splits["val"][label].extend(images[:n_val])
-        splits["test"][label].extend(images[n_val : n_val + n_test])
-        splits["train"][label].extend(images[n_val + n_test :])
-
-    print("\n=== TAXONOMIC FILTER SUMMARY ===")
-    print(f"  Insecta folders kept (positive): {insect_folders:,}")
-    print(f"  Plantae folders kept (negative): {plant_folders:,}")
-    print(f"  Other taxa folders ignored:      {ignored_folders:,}")
-
-    active_splits = ["train"]
-    if val_ratio > 0:
-        active_splits.append("val")
-    if test_ratio > 0:
-        active_splits.append("test")
-
-    for split_name in active_splits:
-        pos_imgs = splits[split_name]["positive"]
-        neg_imgs = splits[split_name]["negative"]
-
-        rng.shuffle(pos_imgs)
-        rng.shuffle(neg_imgs)
-
-        if balance_classes:
-            min_count = min(len(pos_imgs), len(neg_imgs))
-            pos_imgs = pos_imgs[:min_count]
-            neg_imgs = neg_imgs[:min_count]
-
-        print(f"\n[{split_name.upper()}] Saving {len(pos_imgs):,} positive (Insecta) | {len(neg_imgs):,} negative (Plantae)")
-
-        for label, selected_imgs in (("positive", pos_imgs), ("negative", neg_imgs)):
-            out_cls_dir = dst_root / split_name / label
-            os.makedirs(to_win_long_path(out_cls_dir), exist_ok=True)
-
-            for idx, src_path in enumerate(
-                tqdm(selected_imgs, desc=f"  {split_name}/{label}", unit="img", leave=False)
-            ):
-                # Prefix filename with taxon ID (e.g., inat_00218_000001.jpg) for traceability
-                taxon_id = src_path.parent.name.split("_")[0]
-                dst_path = out_cls_dir / f"inat_{taxon_id}_{idx:06d}{src_path.suffix.lower()}"
-
-                if not grayscale and not center_crop:
-                    _link_or_copy(src_path, dst_path)
-                else:
-                    img = cv2.imread(to_win_long_path(src_path))
-                    if img is None:
-                        continue
-                    if center_crop:
-                        img = _center_crop_square(img)
-                    if grayscale:
-                        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    cv2.imwrite(to_win_long_path(dst_path.with_suffix(".jpg")), img)
-
-    print(f"\nDone! Clean Insecta vs. Plantae dataset saved to:\n  {dst_root}\n")
-    return dst_root
+def _is_positive_candidate(base_name: str, positive_filename_prefixes: tuple[str, ...] | None) -> bool:
+    """Returns True if `base_name` matches allowed positive prefixes (or if no prefix filter is set)."""
+    if not positive_filename_prefixes:
+        return True
+    lower_name = base_name.lower()
+    return any(lower_name.startswith(p.lower()) for p in positive_filename_prefixes)
 
 
-# ==========================================
-# 4. TILING & GEOMETRY HELPERS (YOLO & VOC)
-# ==========================================
 def _load_yolo_class_names(ann_path: Path) -> dict[int, str]:
-    """Loads optional classes.txt / data.yaml names alongside YOLO labels so classes like 'shadow' can be filtered."""
+    """Loads optional classes.txt names alongside YOLO labels so excluded classes can be filtered."""
     for candidate in (ann_path.parent / "classes.txt", ann_path.parent.parent / "classes.txt"):
         long_cand = to_win_long_path(candidate)
         if os.path.isfile(long_cand):
@@ -599,20 +479,41 @@ def _collect_bbox_splits(
     seed: int,
 ) -> dict[str, list[tuple[str, Path, Path]]]:
     """
-    Detects dataset layout:
-    1. Explicit train/val/test subfolders
+    Detects dataset layout across varying folder naming conventions:
+    1. Explicit train/training/training_dataset/val/valid/validation/test/testing subfolders
     2. images/ + labels/ (or Images/ + Annotations/) subfolders
     3. Flat directory with images and .txt/.xml files in the same folder
+    4. Recursive scan for all paired images + .txt/.xml annotations anywhere under src_root
     """
+    current_root = src_root
+    while current_root.is_dir():
+        subdirs = [d for d in current_root.iterdir() if d.is_dir()]
+        files = [f for f in current_root.iterdir() if f.is_file()]
+        if len(subdirs) == 1 and not files:
+            inner_name = subdirs[0].name.lower()
+            is_known_leaf = (
+                re.fullmatch(
+                    r"(train|training|training_dataset|val|valid|validation|test|testing)([_-].*)?",
+                    inner_name,
+                )
+                or inner_name in ("images", "labels", "annotations")
+            )
+            if not is_known_leaf:
+                current_root = subdirs[0]
+                continue
+        break
+
     split_folders: dict[str, list[Path]] = {}
-    for entry in sorted(src_root.iterdir()):
+    for entry in sorted(current_root.iterdir()):
         if not entry.is_dir():
             continue
-        match = re.fullmatch(r"(train|val|valid|test)\d*", entry.name.lower())
-        if match:
-            raw_key = match.group(1)
-            canonical = "val" if raw_key == "valid" else raw_key
-            split_folders.setdefault(canonical, []).append(entry)
+        name_l = entry.name.lower()
+        if re.fullmatch(r"(train|training|training_dataset)([_-].*|\d*)?", name_l):
+            split_folders.setdefault("train", []).append(entry)
+        elif re.fullmatch(r"(val|valid|validation)([_-].*|\d*)?", name_l):
+            split_folders.setdefault("val", []).append(entry)
+        elif re.fullmatch(r"(test|testing)([_-].*|\d*)?", name_l):
+            split_folders.setdefault("test", []).append(entry)
 
     if split_folders:
         split_pairs: dict[str, list[tuple[str, Path, Path]]] = {}
@@ -625,16 +526,40 @@ def _collect_bbox_splits(
                 if pair_dirs is not None:
                     combined.extend(_index_bbox_pairs(*pair_dirs))
                 else:
-                    combined.extend(_index_bbox_pairs(sub_path, sub_path))
-            split_pairs[split_name] = combined
-        return split_pairs
+                    try:
+                        combined.extend(_index_bbox_pairs(sub_path, sub_path))
+                    except FileNotFoundError:
+                        img_map: dict[str, Path] = {}
+                        ann_map: dict[str, Path] = {}
+                        for p in sorted(sub_path.rglob("*")):
+                            if not p.is_file():
+                                continue
+                            suf = p.suffix.lower()
+                            if suf in IMAGE_EXTENSIONS:
+                                img_map[p.stem] = p
+                            elif (suf == ".txt" and p.name.lower() != "classes.txt") or suf == ".xml":
+                                ann_map[p.stem] = p
+                        combined.extend(
+                            (stem, ip, ann_map[stem])
+                            for stem, ip in sorted(img_map.items())
+                            if stem in ann_map
+                        )
+            if combined:
+                split_pairs[split_name] = combined
+        if split_pairs:
+            return split_pairs
 
-    pair_dirs = _find_image_and_ann_dirs(src_root)
+    pair_dirs = _find_image_and_ann_dirs(current_root)
     if pair_dirs is not None:
         img_root, ann_root = pair_dirs
-        if any((img_root / s).is_dir() for s in ("train", "val", "valid", "test")):
+        split_aliases = {
+            "train": ["train", "training"],
+            "val": ["val", "valid", "validation"],
+            "test": ["test", "testing"],
+        }
+        if any((img_root / alias).is_dir() for aliases in split_aliases.values() for alias in aliases):
             split_pairs = {}
-            for split_name, aliases in (("train", ["train"]), ("val", ["val", "valid"]), ("test", ["test"])):
+            for split_name, aliases in split_aliases.items():
                 for alias in aliases:
                     img_dir = img_root / alias
                     lbl_dir = ann_root / alias
@@ -648,17 +573,36 @@ def _collect_bbox_splits(
         return _split_paired_items(paired_items, val_ratio, test_ratio, seed)
 
     has_flat_images = any(
-        p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in src_root.iterdir()
+        p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in current_root.iterdir()
     )
     if has_flat_images:
-        paired_items = _index_bbox_pairs(src_root, src_root)
+        paired_items = _index_bbox_pairs(current_root, current_root)
+        return _split_paired_items(paired_items, val_ratio, test_ratio, seed)
+
+    image_lookup: dict[str, Path] = {}
+    ann_lookup: dict[str, Path] = {}
+    for p in sorted(current_root.rglob("*")):
+        if not p.is_file():
+            continue
+        suf = p.suffix.lower()
+        if suf in IMAGE_EXTENSIONS:
+            image_lookup[p.stem] = p
+        elif (suf == ".txt" and p.name.lower() != "classes.txt") or suf == ".xml":
+            ann_lookup[p.stem] = p
+
+    paired_items = [
+        (stem, img_p, ann_lookup[stem])
+        for stem, img_p in sorted(image_lookup.items())
+        if stem in ann_lookup
+    ]
+    if paired_items:
         return _split_paired_items(paired_items, val_ratio, test_ratio, seed)
 
     raise ValueError(f"Unrecognized dataset layout inside {src_root}.")
 
 
 # ==========================================
-# 5. BOUNDING BOX TO BINARY CLASSIFICATION
+# 4. BOUNDING BOX TO BINARY CLASSIFICATION
 # ==========================================
 def _tile_split_to_binary_cls(
     paired_items: list[tuple[str, Path, Path]],
@@ -675,6 +619,8 @@ def _tile_split_to_binary_cls(
     draw_boxes: bool,
     seed: int,
     overall_pbar: tqdm | None = None,
+    exclude_yolo_class_ids: set[int] | None = None,
+    positive_filename_prefixes: tuple[str, ...] | None = None,
 ) -> None:
     """Tiles detection images into clean positive and negative crops across the full split."""
     pos_out_dir = split_out_dir / positive_label
@@ -685,13 +631,13 @@ def _tile_split_to_binary_cls(
     rng = random.Random(seed)
     excluded_lower = {c.lower() for c in exclude_classes}
 
-    # Resolve any excluded YOLO class IDs (e.g., 'shadow' in Insect-Detect) if classes.txt exists
-    exclude_yolo_ids: set[int] = set()
+    exclude_yolo_ids: set[int] = set(exclude_yolo_class_ids or ())
     if paired_items and excluded_lower:
         class_map = _load_yolo_class_names(paired_items[0][2])
-        exclude_yolo_ids = {cid for cid, cname in class_map.items() if cname in excluded_lower}
+        exclude_yolo_ids.update(cid for cid, cname in class_map.items() if cname in excluded_lower)
 
     read_flag = cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
+    counters: Counter = Counter()
 
     for n in tile_n:
         grid_divisions = 2 ** n
@@ -718,14 +664,17 @@ def _tile_split_to_binary_cls(
                     overall_pbar.update(1)
                 continue
 
-            orig_boxes = _parse_annotation_file(
-                ann_path,
-                img_w,
-                img_h,
-                single_class=True,
-                exclude_classes=exclude_classes,
-                exclude_yolo_ids=exclude_yolo_ids,
-            )
+            if _is_positive_candidate(base_name, positive_filename_prefixes):
+                orig_boxes = _parse_annotation_file(
+                    ann_path,
+                    img_w,
+                    img_h,
+                    single_class=True,
+                    exclude_classes=exclude_classes,
+                    exclude_yolo_ids=exclude_yolo_ids,
+                )
+            else:
+                orig_boxes = []
 
             for row in range(grid_divisions):
                 ty1 = (row * img_h) // grid_divisions
@@ -755,13 +704,15 @@ def _tile_split_to_binary_cls(
                             else:
                                 has_partial_cut_box = True
 
-                    tile_name = f"{prefix}_n{n}_{base_name}_r{row}_c{col}"
-
                     if kept_local_boxes:
+                        counters[positive_label] += 1
+                        tile_name = f"{prefix}_{counters[positive_label]}"
                         positive_meta.append((tile_name, img_path, tile_rect, positive_label, kept_local_boxes))
                     elif has_partial_cut_box:
                         discarded_partial_tiles += 1
                     else:
+                        counters[negative_label] += 1
+                        tile_name = f"{prefix}_{counters[negative_label]}"
                         negative_meta.append((tile_name, img_path, tile_rect, negative_label, []))
 
             if overall_pbar is not None:
@@ -822,14 +773,16 @@ def prepare_bbox_to_binary_cls(
     grayscale: bool = False,
     downscale: int | tuple[int, int] | float | None = None,
     min_area_ratio: float = 0.50,
-    balance_negative: bool = True,
+    balance_negative: bool = False,
     exclude_classes: tuple[str, ...] = ("shadow",),
+    exclude_yolo_class_ids: set[int] | None = None,
+    positive_filename_prefixes: tuple[str, ...] | None = None,
     draw_boxes: bool = False,
 ) -> Path:
     """
     Converts a bounding-box dataset (YOLO .txt or Pascal VOC .xml) into a binary
     classification dataset (<dst_dir>/{train,val,test}/{positive,negative}).
-    Matches Gardiner et al. (2026): 50% box overlap threshold, shadow exclusion, RGB output.
+    Saves in RGB (3-channel BGR via OpenCV) when grayscale=False.
     """
     src_root = Path(src_dir)
     dst_root = Path(dst_dir)
@@ -885,6 +838,8 @@ def prepare_bbox_to_binary_cls(
                     draw_boxes=draw_boxes,
                     seed=seed,
                     overall_pbar=overall_pbar,
+                    exclude_yolo_class_ids=exclude_yolo_class_ids,
+                    positive_filename_prefixes=positive_filename_prefixes,
                 )
 
     # --- FULL-IMAGE BINARY CLASSIFICATION ---
@@ -894,14 +849,16 @@ def prepare_bbox_to_binary_cls(
             pos_items: list[tuple[str, Path, Path]] = []
             neg_items: list[tuple[str, Path, Path]] = []
 
-            exclude_yolo_ids: set[int] = set()
+            exclude_yolo_ids: set[int] = set(exclude_yolo_class_ids or ())
             if paired_items and exclude_classes:
                 class_map = _load_yolo_class_names(paired_items[0][2])
                 excluded_lower = {c.lower() for c in exclude_classes}
-                exclude_yolo_ids = {cid for cid, cname in class_map.items() if cname in excluded_lower}
+                exclude_yolo_ids.update(cid for cid, cname in class_map.items() if cname in excluded_lower)
 
             for base_name, img_path, ann_path in paired_items:
-                if _has_annotations(ann_path, exclude_classes=exclude_classes, exclude_yolo_ids=exclude_yolo_ids):
+                if _is_positive_candidate(base_name, positive_filename_prefixes) and _has_annotations(
+                    ann_path, exclude_classes=exclude_classes, exclude_yolo_ids=exclude_yolo_ids
+                ):
                     pos_items.append((base_name, img_path, ann_path))
                 else:
                     neg_items.append((base_name, img_path, ann_path))
@@ -916,7 +873,10 @@ def prepare_bbox_to_binary_cls(
             for label, items in ((positive_label, pos_items), (negative_label, neg_items)):
                 out_dir = dst_root / split_name / label
                 os.makedirs(to_win_long_path(out_dir), exist_ok=True)
-                for base_name, img_path, ann_path in tqdm(items, desc=f"{split_name} ({label})", unit="img", leave=False):
+                for idx, (base_name, img_path, ann_path) in enumerate(
+                    tqdm(items, desc=f"{split_name} ({label})", unit="img", leave=False),
+                    start=1,
+                ):
                     img = cv2.imread(to_win_long_path(img_path), read_flag)
                     if img is None:
                         continue
@@ -933,7 +893,7 @@ def prepare_bbox_to_binary_cls(
                         pixel_boxes = [(x1, y1, x2, y2) for _, x1, y1, x2, y2 in parsed]
                         img = _draw_boxes_on_image(img, pixel_boxes)
                     img = _resize_tile(img, downscale)
-                    cv2.imwrite(to_win_long_path(out_dir / f"{ds_prefix}_{split_name}_{base_name}.jpg"), img)
+                    cv2.imwrite(to_win_long_path(out_dir / f"{ds_prefix}_{split_name}_{idx}.jpg"), img)
 
             print(f"  [{split_name.upper()}] {positive_label}: {len(pos_items)} | {negative_label}: {len(neg_items)}")
 
@@ -941,170 +901,232 @@ def prepare_bbox_to_binary_cls(
     return dst_root
 
 
-# ==========================================
-# 6. DATASET COMBINER (WITH PARTIAL SUBSAMPLING)
-# ==========================================
-SplitCap = int | float | str | None
-
-
-def _resolve_split_cap(available_count: int, cap: SplitCap) -> int:
+def prepare_spatial_monitoring_to_binary_cls(
+    src_dir: Path | str,
+    dst_dir: Path | str,
+    positive_label: str = "positive",
+    negative_label: str = "negative",
+    val_ratio: float = 0.16,
+    test_ratio: float = 0.0,
+    seed: int = DEFAULT_SEED,
+    tile_n: int | tuple[int, ...] | None = (2, 3),
+    prefix: str = "spatial_monitoring",
+    grayscale: bool = False,
+    downscale: int | tuple[int, int] | float | None = None,
+    min_area_ratio: float = 0.75,
+    balance_negative: bool = False,
+    draw_boxes: bool = False,
+) -> Path:
     """
-    Resolves a split cap into a concrete per-class integer limit:
-      - None: keep all `available_count`
-      - int: exact count (capped at `available_count`)
-      - float in (0.0, 1.0]: percentage fraction of `available_count`
-      - str ending with '%': percentage of `available_count` (e.g., "16%")
+    Prepares the Spatial Monitoring dataset for binary insect classification:
+    - Only files whose stem starts with 'insect' (case-insensitive) can be marked `positive`.
+    - Files starting with 'flower' (or anything else) are treated strictly as `negative` (background).
+    - Excludes YOLO class ID `1` (flower) so only class ID `0` (insect) boxes trigger `positive` labels.
     """
-    if cap is None:
-        return available_count
-
-    if isinstance(cap, str):
-        raw = cap.strip()
-        if raw.endswith("%"):
-            pct = float(raw[:-1])
-            if not (0.0 < pct <= 100.0):
-                raise ValueError(f"Percentage cap must be in (0%, 100%], got '{cap}'.")
-            return min(available_count, max(1, int(round(available_count * (pct / 100.0)))))
-        if raw.isdigit():
-            return min(available_count, int(raw))
-        raise ValueError(f"Invalid string cap '{cap}'. Expected e.g. '16%' or an integer string.")
-
-    if isinstance(cap, float):
-        if not (0.0 < cap <= 1.0):
-            raise ValueError(f"Float split cap must be in (0.0, 1.0], got {cap}.")
-        return min(available_count, max(1, int(round(available_count * cap))))
-
-    if isinstance(cap, int):
-        if cap <= 0:
-            raise ValueError(f"Integer split cap must be positive, got {cap}.")
-        return min(available_count, cap)
-
-    raise TypeError(f"Unsupported cap type: {type(cap).__name__}")
+    return prepare_bbox_to_binary_cls(
+        src_dir=src_dir,
+        dst_dir=dst_dir,
+        positive_label=positive_label,
+        negative_label=negative_label,
+        val_ratio=val_ratio,
+        test_ratio=test_ratio,
+        seed=seed,
+        tile_n=tile_n,
+        prefix=prefix,
+        grayscale=grayscale,
+        downscale=downscale,
+        min_area_ratio=min_area_ratio,
+        balance_negative=balance_negative,
+        exclude_classes=("flower",),
+        exclude_yolo_class_ids={1},              # Class 0 = insect, Class 1 = flower
+        positive_filename_prefixes=("insect",),  # Only files starting with 'insect' can be positive
+        draw_boxes=draw_boxes,
+    )
 
 
-def build_combined_cls_dataset(
+# ==========================================
+# 5. DATASET COMBINER (REBALANCED SPLITS)
+# ==========================================
+def build_rebalanced_combined_dataset(
     dataset_dirs: dict[str, Path],
     output_dir: Path = PROCESSED_BASE_DIR / "combined_cls_binary_rgb",
-    max_per_split: dict[str, SplitCap | dict[str, SplitCap]] | None = None,
-    balance_each_source: bool = True,
+    split_ratios: tuple[float, float, float] = (0.75, 0.15, 0.10),  # (train, val, test)
     class_names: tuple[str, ...] = ("positive", "negative"),
+    short_prefix: str = "ds",
     seed: int = DEFAULT_SEED,
 ) -> Path:
     """
-    Combines multiple prepared binary classification datasets (train/val/test)
-    into a single folder using hard-links (zero extra disk usage).
+    Pools prepared binary classification images per class across source datasets and
+    existing splits, slices into target `(train, val, test)` ratios, balances classes
+    within each split, and links them with short filenames (`<short_prefix>_<split>_<idx>.jpg`).
     """
-    prefixes = tuple(dataset_dirs.keys())
-    max_per_split = max_per_split or {}
-    rng = random.Random(seed)
+    train_r, val_r, test_r = split_ratios
+    if not math.isclose(train_r + val_r + test_r, 1.0, rel_tol=1e-6):
+        raise ValueError("split_ratios (train, val, test) must sum to 1.0.")
 
     if output_dir.exists():
         print(f"Combined directory already exists at {output_dir}. Skipping (delete manually to rebuild).")
         return output_dir
 
-    print(f"Building combined binary dataset from {list(prefixes)} at:\n  {output_dir}")
-    for split_name in ("train", "val", "test"):
-        split_counts: Counter = Counter()
+    rng = random.Random(seed)
+    pooled_by_cls: dict[str, list[Path]] = {c: [] for c in class_names}
 
-        for ds_prefix, ds_root in dataset_dirs.items():
-            imgs_by_cls: dict[str, list[Path]] = {}
+    print(f"Building rebalanced combined dataset {split_ratios} from {list(dataset_dirs.keys())} at:\n  {output_dir}")
+    for ds_root in dataset_dirs.values():
+        for split_name in ("train", "val", "test"):
             for cls_name in class_names:
                 src_cls_dir = ds_root / split_name / cls_name
                 if src_cls_dir.is_dir():
-                    imgs = sorted(
+                    imgs = [
                         p for p in src_cls_dir.iterdir()
                         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-                    )
-                    rng.shuffle(imgs)
-                    imgs_by_cls[cls_name] = imgs
-                else:
-                    imgs_by_cls[cls_name] = []
+                    ]
+                    pooled_by_cls[cls_name].extend(imgs)
 
-            if not any(imgs_by_cls.values()):
-                continue
+    buckets: dict[str, dict[str, list[Path]]] = {
+        s: {c: [] for c in class_names} for s in ("train", "val", "test")
+    }
+    for cls_name in class_names:
+        imgs = list(pooled_by_cls[cls_name])
+        rng.shuffle(imgs)
+        n_total = len(imgs)
+        n_train = int(n_total * train_r)
+        n_val = int(n_total * val_r)
 
-            ds_caps = max_per_split.get(ds_prefix)
-            raw_cap: SplitCap = ds_caps.get(split_name) if isinstance(ds_caps, dict) else ds_caps
+        buckets["train"][cls_name] = imgs[:n_train]
+        buckets["val"][cls_name] = imgs[n_train : n_train + n_val]
+        buckets["test"][cls_name] = imgs[n_train + n_val :]
 
-            if balance_each_source and all(len(imgs_by_cls[c]) > 0 for c in class_names):
-                avail_min = min(len(imgs_by_cls[c]) for c in class_names)
-                per_class_limits = {c: _resolve_split_cap(avail_min, raw_cap) for c in class_names}
-            else:
-                per_class_limits = {c: _resolve_split_cap(len(imgs_by_cls[c]), raw_cap) for c in class_names}
+    for split_name in ("train", "val", "test"):
+        min_cls_count = min(len(buckets[split_name][c]) for c in class_names)
+        if min_cls_count == 0:
+            continue
 
-            for cls_name in class_names:
-                selected = imgs_by_cls[cls_name][: per_class_limits[cls_name]]
-                if not selected:
-                    continue
+        for cls_name in class_names:
+            selected = buckets[split_name][cls_name][:min_cls_count]
+            target_dir = output_dir / split_name / cls_name
+            os.makedirs(to_win_long_path(target_dir), exist_ok=True)
+            for idx, img_path in enumerate(
+                tqdm(selected, desc=f"Linking {split_name}/{cls_name}", unit="img", leave=False),
+                start=1,
+            ):
+                dst_path = target_dir / f"{short_prefix}_{split_name}_{idx}.jpg"
+                _link_or_copy(img_path, dst_path)
 
-                target_dir = output_dir / split_name / cls_name
-                os.makedirs(to_win_long_path(target_dir), exist_ok=True)
-
-                for img_path in tqdm(
-                    selected,
-                    desc=f"Linking {ds_prefix}/{split_name}/{cls_name}",
-                    unit="img",
-                    leave=False,
-                ):
-                    dst_path = target_dir / f"{ds_prefix}_{img_path.name}"
-                    _link_or_copy(img_path, dst_path)
-                    split_counts[cls_name] += 1
-
-        if any(split_counts.values()):
-            summary_str = " | ".join(f"{c}: {split_counts[c]:,}" for c in class_names)
-            print(f"  [{split_name.upper()}] {summary_str}")
+        summary_str = " | ".join(f"{c}: {min_cls_count:,}" for c in class_names)
+        print(f"  [{split_name.upper()}] {summary_str}")
 
     print("Combined binary classification dataset complete!\n")
     return output_dir
 
 
-# ==========================================
-# 7. MAIN EXECUTION (PAPER MIX: INAT + PARTIAL ECOSTACK & INSECT-DETECT IN RGB)
-# ==========================================
-if __name__ == "__main__":
-    USE_GRAYSCALE = False  # False = RGB (3-channel color per Gardiner et al., 2026)
-    COLOR_TAG = "gray" if USE_GRAYSCALE else "rgb"
+def build_all_combined_cls_binary(
+    processed_base_dir: Path | str = PROCESSED_BASE_DIR,
+    output_dir: Path | str | None = None,
+    prefixes: tuple[str, ...] = COMBINED_PREFIXES,
+    color_tag: str = "rgb",
+    dataset_dirs: dict[str, Path | str] | None = None,
+    split_ratios: tuple[float, float, float] = (0.75, 0.15, 0.10),
+    class_names: tuple[str, ...] = ("positive", "negative"),
+    short_prefix: str = "ds",
+    seed: int = DEFAULT_SEED,
+) -> Path:
+    """
+    Merges prepared RGB binary classification datasets matching `prefixes`
+    (excluding `inat` and `AMI`) into `combined_cls_binary_rgb`, applies target
+    `(train, val, test)` split ratios, and balances classes per split.
+    """
+    base_dir = Path(processed_base_dir)
+    out_path = Path(output_dir) if output_dir is not None else (base_dir / f"combined_cls_binary_{color_tag}")
 
-    # --- 1. iNaturalist Insecta vs. Plantae (Binary) ---
-    raw_inat_dir = Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\iNatmini")
-    inat_binary_out = PROCESSED_BASE_DIR / f"inat_cls_binary_{COLOR_TAG}"
+    resolved_dirs: dict[str, Path] = {}
+    if dataset_dirs is not None:
+        for prefix in prefixes:
+            if prefix in dataset_dirs and Path(dataset_dirs[prefix]).is_dir():
+                resolved_dirs[prefix] = Path(dataset_dirs[prefix])
+    else:
+        for prefix in prefixes:
+            for candidate in (
+                base_dir / f"{prefix}_cls_binary_{color_tag}",
+                base_dir / f"{prefix}_cls_binary",
+            ):
+                if candidate.is_dir():
+                    resolved_dirs[prefix] = candidate
+                    break
 
-    prepare_inat_insect_vs_plant(
-        src_dir=raw_inat_dir,
-        dst_dir=inat_binary_out,
-        val_ratio=0.16,
-        test_ratio=0.0,
-        balance_classes=True,
-        grayscale=USE_GRAYSCALE,
-        center_crop=False,
+    missing = [p for p in prefixes if p not in resolved_dirs]
+    if missing:
+        print(f"[INFO] Skipping missing prepared datasets: {missing}")
+
+    if not resolved_dirs:
+        raise FileNotFoundError(
+            f"No prepared binary datasets found in '{base_dir}' for prefixes: {prefixes}"
+        )
+
+    return build_rebalanced_combined_dataset(
+        dataset_dirs=resolved_dirs,
+        output_dir=out_path,
+        split_ratios=split_ratios,
+        class_names=class_names,
+        short_prefix=short_prefix,
+        seed=seed,
     )
 
-    # --- 2. Detection Datasets (EcoStack & Insect-Detect) -> Tiled Binary Classification ---
-    ecostack_binary_out = PROCESSED_BASE_DIR / f"ecostack_cls_binary_{COLOR_TAG}"
-    insect_detect_binary_out = PROCESSED_BASE_DIR / f"insect_detect_cls_binary_{COLOR_TAG}"
 
+# ==========================================
+# 6. MAIN EXECUTION (ALL IN RGB)
+# ==========================================
+if __name__ == "__main__":
+    USE_GRAYSCALE = False  # Always False -> save all datasets in RGB
+    COLOR_TAG = "rgb"
+    SPLIT_RATIOS = (0.75, 0.15, 0.10)  # (train, val, test)
+
+    DATASET_ROOT = Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet")
+
+    # --- 1. Standard Detection Datasets -> Tiled RGB Binary Classification ---
     trap_cls_datasets = [
         {
-            "src": Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\EcoStack"),
-            "dst": ecostack_binary_out,
-            "prefix": "ecostack",
+            "src": DATASET_ROOT / "EcoStack",
+            "dst": PROCESSED_BASE_DIR / f"ecostack_cls_binary_{COLOR_TAG}",
+            "prefix": "ec",
             "tile_n": (2, 3),
             "val_ratio": 0.16,
             "test_ratio": 0.0,
             "exclude_classes": (),
         },
         {
-            "src": Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\Insect_Detect"),
-            "dst": insect_detect_binary_out,
-            "prefix": "insect_detect",
+            "src": DATASET_ROOT / "Insect_Detect",
+            "dst": PROCESSED_BASE_DIR / f"insect_detect_cls_binary_{COLOR_TAG}",
+            "prefix": "id",
             "tile_n": (2, 3),
             "val_ratio": 0.16,
             "test_ratio": 0.0,
-            "exclude_classes": ("shadow",),  # Paper Section 2.2: treat Insect-Detect shadow labels as background
+            "exclude_classes": ("shadow",),
+        },
+        {
+            "src": DATASET_ROOT / "Honeybee_Lambsear",
+            "dst": PROCESSED_BASE_DIR / f"honeybee_lambsear_cls_binary_{COLOR_TAG}",
+            "prefix": "hl",
+            "tile_n": (2, 3),
+            "val_ratio": 0.16,
+            "test_ratio": 0.0,
+            "exclude_classes": (),
+        },
+        {
+            "src": DATASET_ROOT / "Honeybee_Scaevola",
+            "dst": PROCESSED_BASE_DIR / f"honeybee_scaevola_cls_binary_{COLOR_TAG}",
+            "prefix": "hs",
+            "tile_n": (2, 3),
+            "val_ratio": 0.16,
+            "test_ratio": 0.0,
+            "exclude_classes": (),
         },
     ]
 
     for ds in trap_cls_datasets:
+        if not ds["src"].exists():
+            print(f"[SKIP] Source folder not found: {ds['src']}")
+            continue
         prepare_bbox_to_binary_cls(
             src_dir=ds["src"],
             dst_dir=ds["dst"],
@@ -1116,33 +1138,42 @@ if __name__ == "__main__":
             prefix=ds["prefix"],
             grayscale=USE_GRAYSCALE,
             downscale=None,
-            min_area_ratio=0.75,      # 75% overlap threshold
-            balance_negative=True,
+            min_area_ratio=0.75,
+            balance_negative=False,
             exclude_classes=ds.get("exclude_classes", ("shadow",)),
             draw_boxes=False,
         )
 
-    # --- 3. Fast Count Summary (Full Individual Folders Before Combining) ---
-    paper_source_dirs = {
-        "inat": inat_binary_out,
-        "ecostack": ecostack_binary_out,
-        "insect_detect": insect_detect_binary_out,
-    }
-    
-    count_cls_datasets(paper_source_dirs, title=f"INDIVIDUAL DATASETS SUMMARY ({COLOR_TAG.upper()})")
+    # --- 2. Spatial Monitoring (Only `insect*` files & class 0 = positive; `flower*` & class 1 = negative) ---
+    spatial_src = DATASET_ROOT / "Spatial Monitoring" / "YOLOv4_Training_and_Test_Dataset"
+    spatial_dst = PROCESSED_BASE_DIR / f"spatial_monitoring_cls_binary_{COLOR_TAG}"
 
-    # --- 4. Combine Like the Paper: Full iNat + Partial EcoStack & Insect-Detect ---
-    combined_paper_out = PROCESSED_BASE_DIR / f"inat_eco_insect_cls_binary_{COLOR_TAG}"
-    build_combined_cls_dataset(
-        dataset_dirs=paper_source_dirs,
-        output_dir=combined_paper_out,
-        max_per_split={
-            "inat": None,
-            "ecostack": "16%",
-            "insect_detect": None,
-        },
-        balance_each_source=True,
+    if spatial_src.exists():
+        prepare_spatial_monitoring_to_binary_cls(
+            src_dir=spatial_src,
+            dst_dir=spatial_dst,
+            val_ratio=0.16,
+            test_ratio=0.0,
+            tile_n=(2, 3),
+            prefix="sm",
+            grayscale=USE_GRAYSCALE,
+            downscale=None,
+            min_area_ratio=0.75,
+            balance_negative=False,
+            draw_boxes=False,
+        )
+    else:
+        print(f"[SKIP] Source folder not found: {spatial_src}")
+
+    # --- 3. Merge Available Datasets (Excluding AMI & iNat), Apply Split Ratios, and Balance ---
+    combined_out = build_all_combined_cls_binary(
+        processed_base_dir=PROCESSED_BASE_DIR,
+        output_dir=PROCESSED_BASE_DIR / f"combined_cls_binary_{COLOR_TAG}",
+        prefixes=COMBINED_PREFIXES,
+        color_tag=COLOR_TAG,
+        split_ratios=SPLIT_RATIOS,
+        short_prefix="ds",
     )
 
-    # Verify the exact composition of the combined folder
-    count_cls_datasets(combined_paper_out, title=f"COMBINED PAPER MIX SUMMARY ({COLOR_TAG.upper()})")
+    # --- 4. Verify Composition ---
+    count_cls_datasets(combined_out, prefixes=COMBINED_PREFIXES, title="COMBINED_CLS_BINARY_RGB SUMMARY")
