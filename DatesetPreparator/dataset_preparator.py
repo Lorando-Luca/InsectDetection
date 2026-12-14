@@ -1072,6 +1072,216 @@ def build_all_combined_cls_binary(
         seed=seed,
     )
 
+def build_sample_cls_datasets(
+    processed_base_dir: Path | str = PROCESSED_BASE_DIR,
+    output_dir: Path | str | None = None,
+    prefixes: tuple[str, ...] = COMBINED_PREFIXES,
+    color_tag: str = "rgb",
+    n_pos: int = 10,
+    n_neg: int = 10,
+    positive_label: str = "positive",
+    negative_label: str = "negative",
+    merge_into_one: bool = False,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Path] | Path:
+    """
+    Creates a lightweight sample dataset (default: 10 positive + 10 negative)
+    from each prepared dataset, sampling strictly from the `train` split.
+
+    Args:
+        processed_base_dir: Base directory containing `<prefix>_cls_binary_<color_tag>`.
+        output_dir: Destination root directory. Defaults to:
+            - `<processed_base_dir>/sample_datasets_<color_tag>` if `merge_into_one=False`
+            - `<processed_base_dir>/sample_combined_cls_binary_<color_tag>` if `merge_into_one=True`
+        prefixes: Dataset prefixes to sample from.
+        color_tag: Tag used in dataset folder names (e.g., "rgb").
+        n_pos: Number of positive images to sample per dataset (from `train`).
+        n_neg: Number of negative images to sample per dataset (from `train`).
+        merge_into_one:
+            - False: Creates `<output_dir>/<prefix>_cls_binary_<color_tag>/train/{positive,negative}`
+            - True: Merges all sampled images into `<output_dir>/train/{positive,negative}`
+        seed: Random seed for reproducible sampling.
+    """
+    base_dir = Path(processed_base_dir)
+    if output_dir is None:
+        out_root = base_dir / (
+            f"sample_combined_cls_binary_{color_tag}"
+            if merge_into_one
+            else f"sample_datasets_{color_tag}"
+        )
+    else:
+        out_root = Path(output_dir)
+
+    rng = random.Random(seed)
+    created_paths: dict[str, Path] = {}
+
+    print(
+        f"Creating sample datasets ({n_pos} {positive_label} + {n_neg} {negative_label} "
+        f"per dataset from 'train' only) at:\n  {out_root}"
+    )
+
+    for prefix in prefixes:
+        # Locate the prepared dataset directory
+        src_ds_dir = None
+        for candidate in (
+            base_dir / f"{prefix}_cls_binary_{color_tag}",
+            base_dir / f"{prefix}_cls_binary",
+        ):
+            if candidate.is_dir():
+                src_ds_dir = candidate
+                break
+
+        if src_ds_dir is None:
+            print(f"  [SKIP] Prepared dataset not found for prefix: '{prefix}'")
+            continue
+
+        target_ds_dir = (
+            out_root if merge_into_one else (out_root / f"{prefix}_cls_binary_{color_tag}")
+        )
+        created_paths[prefix] = target_ds_dir
+
+        counts_sampled = {}
+        for cls_name, k in ((positive_label, n_pos), (negative_label, n_neg)):
+            src_train_cls = src_ds_dir / "train" / cls_name
+            if not src_train_cls.is_dir():
+                print(f"  [WARN] Missing train folder: {src_train_cls}")
+                counts_sampled[cls_name] = 0
+                continue
+
+            all_imgs = sorted(
+                p for p in src_train_cls.iterdir()
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+            )
+
+            sample_k = min(k, len(all_imgs))
+            if sample_k < k:
+                print(
+                    f"  [WARN] '{prefix}' train/{cls_name} only has {len(all_imgs)} images "
+                    f"(requested {k}). Taking all {sample_k}."
+                )
+
+            sampled_imgs = rng.sample(all_imgs, sample_k)
+            dst_train_cls = target_ds_dir / "train" / cls_name
+            os.makedirs(to_win_long_path(dst_train_cls), exist_ok=True)
+
+            for img_path in sampled_imgs:
+                # Preserve original filename (e.g. ec_train_42.jpg) so prefix tracking works
+                dst_path = dst_train_cls / img_path.name
+                _link_or_copy(img_path, dst_path)
+
+            counts_sampled[cls_name] = sample_k
+
+        print(
+            f"  [{prefix}] sampled -> {positive_label}: {counts_sampled[positive_label]} | "
+            f"{negative_label}: {counts_sampled[negative_label]}"
+        )
+
+    print("Sample dataset creation complete!\n")
+    return out_root if merge_into_one else created_paths
+
+def build_sample_cls_datasets(
+    processed_base_dir: Path | str = PROCESSED_BASE_DIR,
+    output_dir: Path | str | None = None,
+    prefixes: tuple[str, ...] = KNOWN_DATASET_PREFIXES,
+    color_tag: str = "rgb",
+    n_pos: int = 10,
+    n_neg: int = 10,
+    positive_label: str = "positive",
+    negative_label: str = "negative",
+    merge_into_one: bool = False,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Path] | Path:
+    """
+    Creates a lightweight sample dataset (default: 10 positive + 10 negative)
+    from each prepared binary dataset in `processed_base_dir`, sampling
+    strictly from the `train` split.
+
+    Automatically detects both `<prefix>_cls_binary_<color_tag>` (e.g., ecostack_cls_binary_rgb)
+    and `<prefix>_cls_binary` (e.g., inat_cls_binary), skipping combined/multiclass folders.
+    """
+    base_dir = Path(processed_base_dir)
+    if output_dir is None:
+        out_root = base_dir / (
+            f"sample_combined_cls_binary_{color_tag}"
+            if merge_into_one
+            else f"sample_datasets_{color_tag}"
+        )
+    else:
+        out_root = Path(output_dir)
+
+    if out_root.exists():
+        print(f"Sample directory already exists at {out_root}. Skipping (delete manually to rebuild).")
+        if merge_into_one:
+            return out_root
+        return {
+            d.name.replace(f"_cls_binary_{color_tag}", "").replace("_cls_binary", ""): d
+            for d in sorted(out_root.iterdir())
+            if d.is_dir()
+        }
+
+    rng = random.Random(seed)
+    created_paths: dict[str, Path] = {}
+
+    print(
+        f"Creating sample datasets ({n_pos} {positive_label} + {n_neg} {negative_label} "
+        f"per dataset from 'train' only) at:\n  {out_root}"
+    )
+
+    for prefix in prefixes:
+        src_ds_dir = None
+        for candidate in (
+            base_dir / f"{prefix}_cls_binary_{color_tag}",
+            base_dir / f"{prefix}_cls_binary",
+        ):
+            if candidate.is_dir():
+                src_ds_dir = candidate
+                break
+
+        if src_ds_dir is None:
+            print(f"  [SKIP] Prepared dataset not found for prefix: '{prefix}'")
+            continue
+
+        # Keep the exact source folder name (e.g., ecostack_cls_binary_rgb or inat_cls_binary)
+        target_ds_dir = out_root if merge_into_one else (out_root / src_ds_dir.name)
+        created_paths[prefix] = target_ds_dir
+
+        counts_sampled: dict[str, int] = {}
+        for cls_name, k in ((positive_label, n_pos), (negative_label, n_neg)):
+            src_train_cls = src_ds_dir / "train" / cls_name
+            if not src_train_cls.is_dir():
+                print(f"  [WARN] Missing train folder: {src_train_cls}")
+                counts_sampled[cls_name] = 0
+                continue
+
+            all_imgs = sorted(
+                p for p in src_train_cls.iterdir()
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+            )
+
+            sample_k = min(k, len(all_imgs))
+            if sample_k < k:
+                print(
+                    f"  [WARN] '{src_ds_dir.name}' train/{cls_name} only has {len(all_imgs)} images "
+                    f"(requested {k}). Taking all {sample_k}."
+                )
+
+            sampled_imgs = rng.sample(all_imgs, sample_k)
+            dst_train_cls = target_ds_dir / "train" / cls_name
+            os.makedirs(to_win_long_path(dst_train_cls), exist_ok=True)
+
+            for img_path in sampled_imgs:
+                dst_path = dst_train_cls / img_path.name
+                _link_or_copy(img_path, dst_path)
+
+            counts_sampled[cls_name] = sample_k
+
+        print(
+            f"  [{src_ds_dir.name}] sampled -> {positive_label}: {counts_sampled[positive_label]} | "
+            f"{negative_label}: {counts_sampled[negative_label]}"
+        )
+
+    print("Sample dataset creation complete!\n")
+    return out_root if merge_into_one else created_paths
 
 # ==========================================
 # 6. MAIN EXECUTION (ALL IN RGB)
@@ -1177,3 +1387,17 @@ if __name__ == "__main__":
 
     # --- 4. Verify Composition ---
     count_cls_datasets(combined_out, prefixes=COMBINED_PREFIXES, title="COMBINED_CLS_BINARY_RGB SUMMARY")
+
+    # --- 5. Create Sample Versions (10 pos + 10 neg per dataset from `train` only) ---
+    # Note: Uses KNOWN_DATASET_PREFIXES so it includes `inat_cls_binary` + all 5 `_rgb` datasets.
+    # Change to `prefixes=COMBINED_PREFIXES` if you want to exclude `inat`.
+    sample_dirs = build_sample_cls_datasets(
+        processed_base_dir=PROCESSED_BASE_DIR,
+        prefixes=KNOWN_DATASET_PREFIXES,
+        color_tag=COLOR_TAG,
+        n_pos=10,
+        n_neg=10,
+        merge_into_one=False,
+        seed=DEFAULT_SEED,
+    )
+    count_cls_datasets(sample_dirs, splits=("train",), title="SAMPLE DATASETS SUMMARY (TRAIN ONLY)")

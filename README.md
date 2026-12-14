@@ -65,3 +65,19 @@ PROJECT SETUP & INSTALLATION GUIDE (WINDOWS)
 | Spatial Monitoring | Spatial Monitoring | Video and Annotated Images | They annotated the frame of the videos where the is an insect, not the video it self | [Link](https://bridges.monash.edu/articles/dataset/Spatial_Monitoring_and_Insect_Behavioural_Analysis_Dataset/21533760) |
 
 
+| High Quality Crop | RGB Crop | Low Mode (ms) | Normal Mode (ms) | High Mode (ms) | Avg (ms) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| False | False | 100.94 | 97.76 | 100.16 | **99.62** |
+| False | True | 101.90 | 98.86 | 100.21 | **100.32** |
+| True | False | 101.83 | 99.32 | 101.62 | **100.92** |
+| True | True | 105.91 | 98.48 | 100.84 | **101.75** |
+
+
+## 3. RGB vs. Grayscale Direct Comparison (Overall)
+
+| Model | HQ Crop | Inf Time | Inf FPS | Strm FPS | Det Rec | Prec | Rec | F1 | Acc | AUROC |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RGB** (`yolo11n_cls_combined_cls_binary_rgb`) | Yes (`HQ1`) | 139.56s | 95.9 | 20.0 | 94.55% | 91.99% | 93.19% | 92.59% | 90.89% | 95.66% |
+| **RGB** (`yolo11n_cls_combined_cls_binary_rgb`) | No (`HQ0`) | 140.51s | 95.2 | 20.0 | 94.55% | 92.23% | 93.32% | 92.77% | 91.13% | 95.70% |
+| **Gray** (`yolo11n_cls_combined_cls_binary`) | Yes (`HQ1`) | 129.48s | 103.4 | 20.0 | 94.55% | 86.23% | 42.63% | 57.06% | 60.85% | 78.32% |
+| **Gray** (`yolo11n_cls_combined_cls_binary`) | No (`HQ0`) | 128.02s | 104.5 | 20.0 | 94.55% | 89.21% | 27.48% | 42.02% | 53.73% | 75.08% |

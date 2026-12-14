@@ -6,6 +6,7 @@ import os
 import shutil
 import time
 
+
 # ==========================================
 # GLOBAL PARAMETERS
 # ==========================================
@@ -29,6 +30,10 @@ MERGE_DIST = 150
 MIN_BOX_SIZE = 128
 CROP_SIZE = 128
 MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
+
+HIGH_QUALITY_CROP = 1
+RGB_CROP = 1
+RETURN_CROP_COORD = True
 
 # ==========================================
 # ISOLATED DEDICATED FUNCTIONS
@@ -203,31 +208,6 @@ def op_apply_mask_to_frame(frame_gray, final_mask):
     return cv2.bitwise_and(frame_gray, frame_gray, mask=final_mask)
 
 
-def save_pipeline_report(
-    output_dir,
-    inference_times_ms,
-    num_boxes,
-    params,
-    csv_filename="benchmark_results.csv"
-):
-    """Appends the average end-to-end time (image loading through crop saving)."""
-    os.makedirs(output_dir, exist_ok=True)
-    csv_path = os.path.join(output_dir, csv_filename)
-
-    avg_time_ms = sum(inference_times_ms) / len(inference_times_ms) if inference_times_ms else 0.0
-    parm_str = "; ".join(f"{k}={v}" for k, v in params.items())
-
-    file_exists = os.path.isfile(csv_path)
-    with open(csv_path, "a", newline="") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["parm", "time", "box"])
-        writer.writerow([parm_str, f"{avg_time_ms:.4f}", num_boxes])
-
-    print(f"Appended end-to-end result to CSV: '{csv_path}' -> time={avg_time_ms:.4f} ms, box={num_boxes}")
-    return csv_path
-
-
 def op_erosion_dilation(binary_mask, kernel_size=10):
     """Performs erosion + dilation in a single OpenCV C++ call (requires equal sizes)."""
     if kernel_size >= 1:
@@ -276,7 +256,6 @@ def extract_crops_from_source(source, bboxes, proc_shape, crop_size=None, return
 # ==========================================
 def process_frame(
     frame_prev, frame_curr, frame_next,
-    orig_shape=None,
     blur_size=DEFAULT_BLUR_SIZE,
     downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
     threshold=LOW_MODE_THRESHOLD,
@@ -286,9 +265,9 @@ def process_frame(
     min_box_size=MIN_BOX_SIZE,
     crop_size=None,
     max_coverage_pct=MAX_MASK_COVERAGE_PCT,
-    save_raw=True,
-    save_rgb=True,
-    return_crop_boxes=False,
+    high_quality_crop=HIGH_QUALITY_CROP,
+    rgb_crop=RGB_CROP,
+    return_crop_boxes=RETURN_CROP_COORD,
 ):
     """
     Runs detection only on blurred, downscaled grayscale frames and returns
@@ -351,13 +330,13 @@ def process_frame(
 
     # Output preparation is deliberately deferred until after detection.
     # Detection above always uses the blurred/downscaled grayscale frames.
-    if save_raw:
-        if save_rgb:
+    if high_quality_crop:
+        if rgb_crop:
             output_source = frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR)
         else:
             output_source = raw_gray_curr
     else:
-        if save_rgb:
+        if rgb_crop:
             output_source = cv2.resize(
                 frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR),
                 (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR
@@ -390,6 +369,7 @@ def process_frame(
 
     crops = crops_result
     return result_frame, crops
+
 # ==========================================
 # TEST FUNCTION
 # ==========================================
@@ -409,6 +389,33 @@ def setup_folder(folder_path):
             except Exception as e:
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
+def save_pipeline_report(
+    output_dir,
+    inference_times_ms,
+    num_boxes,
+    params,
+    mode="",
+    coverage_pct=0.0,
+    csv_filename="benchmark_results.csv"
+):
+    """Appends the average end-to-end time to a CSV with a separate column for each parameter and coverage mode."""
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(output_dir, csv_filename)
+
+    avg_time_ms = sum(inference_times_ms) / len(inference_times_ms) if inference_times_ms else 0.0
+
+    headers = ["mode", "coverage_pct", *params.keys(), "time", "box"]
+    row = [mode, f"{coverage_pct:.4f}", *params.values(), f"{avg_time_ms:.4f}", num_boxes]
+
+    file_exists = os.path.isfile(csv_path)
+    with open(csv_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(headers)
+        writer.writerow(row)
+
+    print(f"Appended result to CSV: '{csv_path}' -> mode={mode} ({coverage_pct:.2f}%), time={avg_time_ms:.4f} ms, box={num_boxes}")
+    return csv_path
 
 def run_pipeline_test(
     input_dir,
@@ -430,13 +437,12 @@ def run_pipeline_test(
     merge_dist=MERGE_DIST,
     min_box_size=MIN_BOX_SIZE,
     crop_size=None,
-    save_raw=True,
-    save_rgb=True,
+    high_quality_crop=HIGH_QUALITY_CROP,
+    rgb_crop=RGB_CROP,
+    return_crop_boxes=RETURN_CROP_COORD,
 ):
     os.makedirs(output_dir, exist_ok=True)
-    run_img_dir = os.path.join(output_dir, f"area_{min_cluster_area}_dilate_{dilate_size}")
-    if save_intermediate:
-        setup_folder(run_img_dir)
+    run_img_dir = output_dir
 
     if not os.path.exists(input_dir):
         print(f"Error: Directory '{input_dir}' does not exist.")
@@ -446,25 +452,17 @@ def run_pipeline_test(
     frame_files = sorted([f for f in os.listdir(input_dir) if f.lower().endswith(valid_extensions)])
 
     if len(frame_files) < 3:
-        print(f"Error: Found only {len(frame_files)} frames. At least 3 are required.")
+        print(f"Error: Found only {len(frame_files)} frames in '{input_dir}'. At least 3 are required.")
         return None
 
     print(f"Found frames: {frame_files[:3]}")
 
-    # Read the three input frames inside each timed iteration so the benchmark
-    # measures the complete cycle, including disk image loading.
     frame_paths = [os.path.join(input_dir, name) for name in frame_files[:3]]
-    crop_output_dir = os.path.join(output_dir, "crops")
-    os.makedirs(crop_output_dir, exist_ok=True)
-
-    print(
-        f"Starting 3-mode pipeline test execution ({num_runs} run(s), "
-        f"save_raw={save_raw}, save_rgb={save_rgb})..."
-    )
     total_times_ms = []
     result_frame = None
     bboxes = []
     crops = []
+    crop_boxes = []
     coverage_pct = 0.0
     mode = "NONE"
     active_threshold = low_mode_threshold
@@ -473,7 +471,6 @@ def run_pipeline_test(
 
     for run_idx in range(num_runs):
         capture_this_run = save_intermediate and (run_idx == 0)
-        # End-to-end timing starts before loading the input images.
         start_time = time.perf_counter()
 
         frame_prev, frame_curr, frame_next = [
@@ -531,18 +528,12 @@ def run_pipeline_test(
         )
 
         # 5. Prepare output only after detection/mask generation is complete.
-        if save_raw:
-            if save_rgb:
-                output_source = frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR)
-            else:
-                output_source = raw_gray_curr
+        if high_quality_crop:
+            output_source = frame_curr if rgb_crop else raw_gray_curr
         else:
             output_source = (
-                cv2.resize(
-                    frame_curr if frame_curr.ndim == 3 else cv2.cvtColor(frame_curr, cv2.COLOR_GRAY2BGR),
-                    (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR
-                )
-                if save_rgb else gray_curr
+                cv2.resize(frame_curr, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR)
+                if rgb_crop else gray_curr
             )
 
         source_h, source_w = output_source.shape[:2]
@@ -551,23 +542,18 @@ def run_pipeline_test(
             else cv2.resize(mask, (source_w, source_h), interpolation=cv2.INTER_NEAREST)
         )
         result_frame = cv2.bitwise_and(output_source, output_source, mask=output_mask)
-        crops = extract_crops_from_source(
+        crops_result = extract_crops_from_source(
             source=output_source,
             bboxes=bboxes,
             proc_shape=target_shape,
-            crop_size=crop_size
+            crop_size=crop_size,
+            return_boxes=return_crop_boxes,
         )
+        if return_crop_boxes:
+            crops, crop_boxes = crops_result
+        else:
+            crops = crops_result
 
-        # Save every run's crops to uniquely named files. Crop disk writes are
-        # deliberately included in the end-to-end benchmark.
-        for crop_idx, crop in enumerate(crops):
-            crop_path = os.path.join(
-                crop_output_dir, f"run_{run_idx:04d}_crop_{crop_idx:03d}.png"
-            )
-            if not cv2.imwrite(crop_path, crop):
-                raise IOError(f"Failed to save crop: {crop_path}")
-
-        # End-to-end timing ends only after all crops have been written.
         run_time_ms = (time.perf_counter() - start_time) * 1000.0
         total_times_ms.append(run_time_ms)
 
@@ -585,7 +571,8 @@ def run_pipeline_test(
 
     # --- WRITE INTERMEDIATE & FINAL IMAGES OUTSIDE TIMING ---
     if save_intermediate and saved_stages:
-        cv2.imwrite(os.path.join(run_img_dir, "01_motion_likelihood.png"), saved_stages["likelihood"])
+        prefix = f"{mode.lower()}_hq{int(bool(high_quality_crop))}_rgb{int(bool(rgb_crop))}"
+        cv2.imwrite(os.path.join(run_img_dir, f"{prefix}_01_motion_likelihood.png"), saved_stages["likelihood"])
 
         thresh_vis = cv2.cvtColor(saved_stages["thresh_mask"], cv2.COLOR_GRAY2BGR)
         cv2.putText(
@@ -593,7 +580,7 @@ def run_pipeline_test(
             f"Mode: {mode} | Threshold: {active_threshold} (Cov: {coverage_pct:.2f}%)",
             (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2
         )
-        cv2.imwrite(os.path.join(run_img_dir, "02_threshold_mask.png"), thresh_vis)
+        cv2.imwrite(os.path.join(run_img_dir, f"{prefix}_02_threshold_mask.png"), thresh_vis)
 
         erode_vis = cv2.cvtColor(saved_stages["eroded_mask"], cv2.COLOR_GRAY2BGR)
         cv2.putText(
@@ -601,12 +588,15 @@ def run_pipeline_test(
             f"Mode: {mode} | Erode Size: {erode_size}",
             (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2
         )
-        cv2.imwrite(os.path.join(run_img_dir, "03_eroded_mask.png"), erode_vis)
+        cv2.imwrite(os.path.join(run_img_dir, f"{prefix}_03_eroded_mask.png"), erode_vis)
 
-        cv2.imwrite(os.path.join(run_img_dir, "04_dilated_centroids.png"), saved_stages["debug_mask"])
+        cv2.imwrite(os.path.join(run_img_dir, f"{prefix}_04_dilated_centroids.png"), saved_stages["debug_mask"])
 
-        # saved_stages["result_frame"] is already 3-channel color
-        vis_result = saved_stages["result_frame"].copy()
+        vis_result = (
+            saved_stages["result_frame"].copy()
+            if saved_stages["result_frame"].ndim == 3
+            else cv2.cvtColor(saved_stages["result_frame"], cv2.COLOR_GRAY2BGR)
+        )
         res_h, res_w = vis_result.shape[:2]
         proc_h, proc_w = saved_stages["proc_shape"]
         sx_vis, sy_vis = res_w / proc_w, res_h / proc_h
@@ -619,14 +609,9 @@ def run_pipeline_test(
                 (0, 0, 255),
                 2
             )
-        cv2.imwrite(os.path.join(run_img_dir, "05_final_result.png"), vis_result)
+        cv2.imwrite(os.path.join(run_img_dir, f"{prefix}_05_final_result.png"), vis_result)
 
-    avg_total_ms = sum(total_times_ms) / len(total_times_ms) if total_times_ms else 0.0
     print(f"Coverage: {coverage_pct:.4f}% -> Mode: {mode}")
-    print(
-        f"--> Average End-to-End Time ({num_runs} runs, image loading + processing + crop saving): "
-        f"{avg_total_ms:.2f} ms"
-    )
 
     params_used = {
         "LOW_COVERAGE_PCT": low_coverage_pct,
@@ -644,24 +629,91 @@ def run_pipeline_test(
         "MERGE_DIST": merge_dist,
         "MIN_BOX_SIZE": min_box_size,
         "CROP_SIZE": crop_size,
-        "SAVE_RAW": save_raw,
-        "SAVE_RGB": save_rgb,
+        "HIGH_QUALITY_CROP": high_quality_crop,
+        "RGB_CROP": rgb_crop,
+        "RETURN_CROP_COORD": return_crop_boxes,
     }
 
     save_pipeline_report(
         output_dir=output_dir,
         inference_times_ms=total_times_ms,
         num_boxes=len(bboxes),
-        params=params_used
+        params=params_used,
+        mode=mode,
+        coverage_pct=coverage_pct,
     )
 
+    if return_crop_boxes:
+        return result_frame, crop_boxes
     return result_frame
 
-# ==========================================
-# MAIN EXECUTION
-# ==========================================
-if __name__ == "__main__":
-    INPUT_DIR = os.path.join("PipelineTest", "TestFrames")
-    OUTPUT_DIR = os.path.join("PipelineTest", "PipelineTestRes")
 
-    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, save_intermediate=0, save_raw=1, save_rgb=1)
+if __name__ == "__main__":
+    BASE_TEST_DIR = "PipelineTest"
+    OUTPUT_DIR = os.path.join(BASE_TEST_DIR, "PipelineTestRes")
+
+    setup_folder(OUTPUT_DIR)
+
+    RUN_QUICK_TEST = False  # True = quick default single test | False = full benchmark
+
+    if RUN_QUICK_TEST:
+        default_mov = "Low_mov"
+        print(f"\n=== Running quick default test [{default_mov}] ===")
+        run_pipeline_test(
+            os.path.join(BASE_TEST_DIR, default_mov),
+            OUTPUT_DIR,
+            save_intermediate=0,
+            num_runs=1,
+        )
+    else:
+        movements = ["Low_mov", "Norm_mov", "High_mov"]
+        combinations = [
+            (True, True),
+            (True, False),
+            (False, True),
+            (False, False),
+        ]
+
+        for mov in movements:
+            mov_input_dir = os.path.join(BASE_TEST_DIR, mov)
+            for high_qual, rgb in combinations:
+                print(f"\n=== Running [{mov}] | high_quality_crop={high_qual}, rgb_crop={rgb} ===")
+                run_pipeline_test(
+                    mov_input_dir,
+                    OUTPUT_DIR,
+                    save_intermediate=0,
+                    high_quality_crop=high_qual,
+                    rgb_crop=rgb,
+                    num_runs=100,
+                )
+
+        csv_path = os.path.join(OUTPUT_DIR, "benchmark_results.csv")
+        with open(csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+
+        lookup = {
+            (r["mode"], r["HIGH_QUALITY_CROP"], r["RGB_CROP"]): float(r["time"])
+            for r in rows
+        }
+        combos = [("True", "True"), ("True", "False"), ("False", "True"), ("False", "False")]
+
+        table_rows = []
+        for hq, rgb in combos:
+            low_t = lookup.get(("LOW", hq, rgb))
+            norm_t = lookup.get(("NORMAL", hq, rgb))
+            high_t = lookup.get(("HIGH", hq, rgb))
+            valid_times = [t for t in (low_t, norm_t, high_t) if t is not None]
+            avg_t = sum(valid_times) / len(valid_times) if valid_times else float("inf")
+            table_rows.append((avg_t, hq, rgb, low_t, norm_t, high_t))
+
+        # Sort by average speed (fastest first)
+        table_rows.sort(key=lambda x: x[0])
+
+        print("\n| High Quality Crop | RGB Crop | Low Mode (ms) | Normal Mode (ms) | High Mode (ms) | Avg (ms) |")
+        print("| :---: | :---: | :---: | :---: | :---: | :---: |")
+        for avg_t, hq, rgb, low_t, norm_t, high_t in table_rows:
+            low_str = f"{low_t:.2f}" if low_t is not None else "—"
+            norm_str = f"{norm_t:.2f}" if norm_t is not None else "—"
+            high_str = f"{high_t:.2f}" if high_t is not None else "—"
+            avg_str = f"**{avg_t:.2f}**" if avg_t != float("inf") else "—"
+            print(f"| {hq} | {rgb} | {low_str} | {norm_str} | {high_str} | {avg_str} |")

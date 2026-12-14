@@ -1,13 +1,6 @@
 /.venv
-/ProcessedFrame_Output
-/RawExtractedFrames
 /InputVideo
 /ProcessedFrames
-/PipelineTest
-/DatasetPreparator/Processed_dataset
 /__pycache__
-
 /DatesetPreparator/Processed_dataset
-*.pyc
-*.pyc
 /DatesetPreparator/runs

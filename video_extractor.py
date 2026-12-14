@@ -15,6 +15,8 @@ from pipeline_core import (
     MERGE_DIST,
     MIN_BOX_SIZE,
     MIN_CLUSTER_AREA,
+    HIGH_QUALITY_CROP,
+    RGB_CROP,
     process_frame,
 )
 from crop_classificator import classify_crop_buffer, load_classifier, save_image
@@ -22,7 +24,7 @@ from crop_classificator import classify_crop_buffer, load_classifier, save_image
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS
 # ==========================================
-VIDEO_PATH = r"InputVideo\cam_1_N.mp4"
+VIDEO_PATH = r"InputVideo\cam_1_N\cam_1_N.avi"
 CAMERA_INDEX = 0
 SIMULATE_VIDEO = True          # True (1) = simulate camera from VIDEO_PATH; False (0) = live webcam
 VIDEO_START_SEC = 175.0        # Optional start offset in seconds when simulating (e.g., 120.0 = minute 2)
@@ -33,7 +35,8 @@ CAMERA_FPS = 20.0              # Exact target FPS pushed into frame_buffer (for 
 BATCH_SIZE = 3                 # Number of frames accumulated before running processing
 MAX_BUFFER_SIZE = 30           # Max frames held in RAM buffer before dropping oldest
 FRAME_SHAPE = (1080, 1920)     # Default input frame resolution (height, width)
-HIGH_CONF_THRESHOLD = 0.70     # Minimum positive probability to also save into High_Conf_Positive_Output
+HIGH_CONF_THRESHOLD = 0.80     # Minimum positive probability to also save into High_Conf_Positive_Output
+
 
 # ==========================================
 # DIRECTORIES & CLASSIFIER CONFIG
@@ -41,8 +44,7 @@ HIGH_CONF_THRESHOLD = 0.70     # Minimum positive probability to also save into 
 BASE_OUTPUT_DIR = Path(__file__).resolve().parent / "ProcessedFrames"
 RUNS_BASE_DIR = Path(__file__).resolve().parent / "DatesetPreparator" / "runs"
 
-# CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary_rgb"
-CLS_MODEL_NAME = Path("mobilenetv2") / "mobilenetv2_a0.35_128x128x1_inat_eco_insect_cls_binary"
+CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary_rgb"
 CLS_MODEL_DIR = RUNS_BASE_DIR / CLS_MODEL_NAME
 CLS_WEIGHTS_PATH = CLS_MODEL_DIR / "weights" / "best.pt"
 # ==========================================
@@ -139,6 +141,22 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Save raw captured frames in camera thread before buffering: true/false (default: True)",
     )
+    parser.add_argument(
+        "--high-quality-crop",
+        type=str_to_bool,
+        nargs="?",
+        const=True,
+        default=bool(HIGH_QUALITY_CROP),
+        help=f"Extract crops from full-resolution source frame: true/false (default: {HIGH_QUALITY_CROP})",
+    )
+    parser.add_argument(
+        "--rgb-crop",
+        type=str_to_bool,
+        nargs="?",
+        const=True,
+        default=bool(RGB_CROP),
+        help=f"Extract RGB color crops instead of grayscale: true/false (default: {RGB_CROP})",
+    )
     return parser.parse_args()
 
 
@@ -196,6 +214,7 @@ def camera_capture_worker(
     start_sec: float,
     frame_buffer: queue.Queue,
     stop_event: threading.Event,
+    ready_event: threading.Event,
     raw_output_dir: Path | None = None,
     video_name: str = "stream",
     max_frames: int | None = None,
@@ -209,6 +228,7 @@ def camera_capture_worker(
     if not cap.isOpened():
         print(f"[ERROR] Could not open camera/video source: {source}")
         stop_event.set()
+        ready_event.set()
         return
 
     source_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -228,6 +248,7 @@ def camera_capture_worker(
             )
             cap.release()
             stop_event.set()
+            ready_event.set()
             return
 
         if start_raw_frame > 0:
@@ -262,6 +283,8 @@ def camera_capture_worker(
             f"[CAMERA] Opened webcam {source} | Constant Buffer FPS: {effective_fps:.2f} FPS | "
             f"Driver reported FPS: {cap.get(cv2.CAP_PROP_FPS):.1f}"
         )
+
+    ready_event.set()
 
     frame_interval = 1.0 / effective_fps if effective_fps > 0 else 0.0
     next_capture_time = time.perf_counter()
@@ -342,6 +365,8 @@ def run_camera_pipeline(
     target_fps: float = CAMERA_FPS,
     frame_shape: tuple[int, int] = FRAME_SHAPE,
     save_raw: bool = True,
+    high_quality_crop: bool = bool(HIGH_QUALITY_CROP),
+    rgb_crop: bool = bool(RGB_CROP),
 ) -> None:
     source: int | str = video_path if simulate_video else CAMERA_INDEX
     video_name = Path(video_path).stem if simulate_video else f"camera_{CAMERA_INDEX}"
@@ -351,14 +376,15 @@ def run_camera_pipeline(
     processed_frames_out_dir = output_dir / "ProcessedFrame_Output"
     crops_out_dir = output_dir / "Crops_Output"
     classified_crops_dir = output_dir / "Classified_Crops_Output"
-    final_cls_dir = classified_crops_dir / model_subpath
-    high_conf_pos_dir = output_dir / "High_Conf_Positive_Output" / model_subpath
+    final_cls_dir = classified_crops_dir
+    high_conf_pos_dir = output_dir / "High_Conf_Positive_Output"
     crop_metadata_path = output_dir / "Crops_Metadata.csv"
     pipeline_log_path = output_dir / "Classification_Log.txt"
 
     frame_buffer: queue.Queue = queue.Queue(maxsize=MAX_BUFFER_SIZE)
     crop_buffer: list[tuple[str, np.ndarray]] = []
     stop_event = threading.Event()
+    ready_event = threading.Event()
 
     setup_folder(output_dir)
     if save_raw:
@@ -392,6 +418,7 @@ def run_camera_pipeline(
             start_sec,
             frame_buffer,
             stop_event,
+            ready_event,
             raw_frames_out_dir if save_raw else None,
             video_name,
             max_frames,
@@ -400,12 +427,14 @@ def run_camera_pipeline(
         daemon=True,
     )
     capture_thread.start()
+    ready_event.wait()
 
     limit_str = f"{max_frames} frames" if (max_frames is not None and max_frames > 0) else "unlimited"
     start_str = f"frame {start_frame}" if start_frame is not None else f"{start_sec}s"
     print(
         f"[PIPELINE] Video: '{video_name}' ({video_path if simulate_video else 'LIVE'}) | "
         f"Start: {start_str} | Max Frames: {limit_str} | Target FPS: {target_fps} | Batch size: {BATCH_SIZE} | "
+        f"HQ Crop: {high_quality_crop} | RGB Crop: {rgb_crop} | "
         f"Save high-conf (>={high_conf_threshold:.2f}): {save_high_conf} | Save raw: {save_raw}\n"
     )
 
@@ -443,13 +472,14 @@ def run_camera_pipeline(
             t_proc = time.perf_counter()
             result_frame, crops, crop_boxes = process_frame(
                 frame_prev, frame_curr, frame_next,
-                orig_shape=frame_shape,
                 blur_size=DEFAULT_BLUR_SIZE,
                 downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
                 threshold=DEFAULT_THRESHOLD,
                 min_cluster_area=MIN_CLUSTER_AREA,
                 merge_dist=MERGE_DIST,
                 min_box_size=MIN_BOX_SIZE,
+                high_quality_crop=high_quality_crop,
+                rgb_crop=rgb_crop,
                 return_crop_boxes=True,
             )
             total_proc_time += time.perf_counter() - t_proc
@@ -606,4 +636,6 @@ if __name__ == "__main__":
         target_fps=args.fps,
         frame_shape=(args.height, args.width),
         save_raw=args.save_raw,
+        high_quality_crop=args.high_quality_crop,
+        rgb_crop=args.rgb_crop,
     )

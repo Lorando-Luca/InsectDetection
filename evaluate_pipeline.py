@@ -19,8 +19,7 @@ INPUT_DIR = Path(__file__).resolve().parent / "InputVideo"
 BASE_OUTPUT_DIR = Path(__file__).resolve().parent / "ProcessedFrames"
 EXTRACTOR_SCRIPT = Path(__file__).resolve().parent / "video_extractor.py"
 
-CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary_rgb"
-# CLS_MODEL_NAME = Path("mobilenetv2") / "mobilenetv2_a0.35_128x128x1_inat_eco_insect_cls_binary"
+DEFAULT_CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary"
 
 TARGET_FPS = 20.0
 START_SEC = 0.0
@@ -35,14 +34,14 @@ VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".h264")
 
 
 # =============================================================================
-# CLI ARGUMENTS (ONLY --all-video & --no-seg)
+# CLI ARGUMENTS
 # =============================================================================
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate video extraction, Stage 1 frame detection, and Stage 2 crop classification "
-            "using per-video subfolders in InputVideo/."
+            "across all 4 (high_quality_crop, rgb_crop) combinations on the first video with segments."
         )
     )
     parser.add_argument(
@@ -52,6 +51,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-seg", action="store_true",
         help="Run on the full video without segment filtering (default: segments only).",
+    )
+    parser.add_argument(
+        "--model", type=Path, default=DEFAULT_CLS_MODEL_NAME,
+        help=f"Classifier model path relative to the models directory (default: {DEFAULT_CLS_MODEL_NAME}).",
     )
     return parser.parse_args()
 
@@ -158,13 +161,19 @@ def discover_video_items(all_video: bool, no_seg: bool) -> list[dict]:
 
 def run_video_extraction(
     video_path: Path,
+    model_name: Path,
     start_frame: int | None = None,
     max_frames: int | None = None,
+    high_quality_crop: bool = True,
+    rgb_crop: bool = True,
 ) -> dict:
     """Run video_extractor.py with save_raw=false and save_high_conf=false, capturing time & FPS."""
     limit_label = f"MAX {max_frames} FRAMES" if max_frames is not None else "FULL VIDEO"
     print("\n" + "=" * 72)
-    print(f"EXTRACTION [{video_path.stem}] - RUNNING VIDEO EXTRACTOR ({limit_label})")
+    print(
+        f"EXTRACTION [{video_path.stem}] - RUNNING VIDEO EXTRACTOR "
+        f"({limit_label} | HQ_CROP={high_quality_crop} | RGB_CROP={rgb_crop})"
+    )
     print("=" * 72)
 
     if not EXTRACTOR_SCRIPT.exists():
@@ -175,11 +184,13 @@ def run_video_extraction(
         str(EXTRACTOR_SCRIPT),
         "--simulate", "1",
         "--video", str(video_path),
-        "--model", str(CLS_MODEL_NAME),
+        "--model", str(model_name),
         "--start-sec", str(START_SEC),
         "--fps", str(TARGET_FPS),
         "--save-raw", "false",
         "--save-high-conf", "false",
+        "--high-quality-crop", str(high_quality_crop).lower(),
+        "--rgb-crop", str(rgb_crop).lower(),
     ]
     if start_frame is not None:
         cmd.extend(["--start-frame", str(start_frame)])
@@ -294,6 +305,9 @@ def build_evaluated_raw_frames_from_segments(
 def run_segmented_video_extraction(
     video_path: Path,
     segments: list[dict],
+    model_name: Path,
+    high_quality_crop: bool = True,
+    rgb_crop: bool = True,
 ) -> tuple[dict, set[int]]:
     """
     Run video_extractor.py once per segment in <video>_segments.csv, merge all
@@ -337,7 +351,12 @@ def run_segmented_video_extraction(
             f"start_frame={start_frame}, duration_frames={duration_frames} (max_frames={aligned_max_frames}) ---"
         )
         stats = run_video_extraction(
-            video_path, start_frame=start_frame, max_frames=aligned_max_frames
+            video_path,
+            model_name=model_name,
+            start_frame=start_frame,
+            max_frames=aligned_max_frames,
+            high_quality_crop=high_quality_crop,
+            rgb_crop=rgb_crop,
         )
 
         tot_processed += stats.get("processed_frames") or 0
@@ -649,7 +668,6 @@ def run_stage1(
             and frame_id not in processed_raw_frames
         ]
     else:
-        # Full-video evaluation (all sampled frames from start_raw_frame through end of video)
         eval_start = start_raw_frame
         eval_end_raw_frame = max(sampled_raw_frames) if sampled_raw_frames else start_raw_frame - 1
         eval_processed_frames = {
@@ -797,13 +815,30 @@ def get_video_dimensions(video_path: Path) -> tuple[int | None, int | None]:
     return (width or None), (height or None)
 
 
-def crop_gt_coverage(row: dict, gt_area: tuple[float, float, float, float]) -> float:
-    """Return intersection area / GT-area area for a crop and a virtual GT square."""
+def get_processed_frame_dimensions(processed_dir: Path) -> tuple[int | None, int | None]:
+    """Return (width, height) of the saved processed frames to detect downscaled crop coordinates."""
+    if not processed_dir.exists():
+        return None, None
+    for img_path in processed_dir.glob("*.png"):
+        img = cv2.imread(str(img_path))
+        if img is not None:
+            h, w = img.shape[:2]
+            return (w or None), (h or None)
+    return None, None
+
+
+def crop_gt_coverage(
+    row: dict,
+    gt_area: tuple[float, float, float, float],
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+) -> float:
+    """Return intersection area / GT-area area for a crop (rescaled to full video space) and a GT box."""
     try:
-        crop_x1 = float(row["x1"])
-        crop_y1 = float(row["y1"])
-        crop_x2 = float(row["x2"])
-        crop_y2 = float(row["y2"])
+        crop_x1 = float(row["x1"]) * scale_x
+        crop_y1 = float(row["y1"]) * scale_y
+        crop_x2 = float(row["x2"]) * scale_x
+        crop_y2 = float(row["y2"]) * scale_y
     except (KeyError, TypeError, ValueError):
         return 0.0
 
@@ -821,13 +856,15 @@ def crop_gt_coverage(row: dict, gt_area: tuple[float, float, float, float]) -> f
 def crop_matches_gt_instances(
     row: dict,
     instances: list[dict],
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
 ) -> tuple[bool, float, dict | None]:
     """Match a crop against the best-overlapping GT box in the frame."""
     best_coverage = 0.0
     best_instance: dict | None = None
 
     for inst in instances:
-        cov = crop_gt_coverage(row, inst["area"])
+        cov = crop_gt_coverage(row, inst["area"], scale_x=scale_x, scale_y=scale_y)
         if cov > best_coverage or best_instance is None:
             best_coverage = cov
             best_instance = inst
@@ -879,7 +916,7 @@ def prepare_evaluated_crop_dirs(eval_crops_dir: Path) -> dict[str, Path]:
     return category_dirs
 
 
-def run_stage2(video_path: Path, gt_path: Path) -> dict:
+def run_stage2(video_path: Path, gt_path: Path, model_name: Path) -> dict:
     video_name = video_path.stem
     print("\n" + "=" * 72)
     print(f"STAGE 2 [{video_name}] - CROP-LEVEL CLASSIFICATION EVALUATION")
@@ -897,6 +934,10 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
     eval_crops_dir = metadata_path.parent / "Evaluated_Crops"
     category_dirs = prepare_evaluated_crop_dirs(eval_crops_dir)
     frame_width, frame_height = get_video_dimensions(video_path)
+    proc_width, proc_height = get_processed_frame_dimensions(metadata_path.parent / "ProcessedFrame_Output")
+
+    scale_x = (frame_width / proc_width) if (frame_width and proc_width) else 1.0
+    scale_y = (frame_height / proc_height) if (frame_height and proc_height) else 1.0
 
     gt_by_frame, _ = load_ground_truth(
         gt_path,
@@ -929,7 +970,7 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
             if gt["has_insect"]:
                 insect_frames += 1
                 matches_with_coverage = [
-                    (row, *crop_matches_gt_instances(row, instances))
+                    (row, *crop_matches_gt_instances(row, instances, scale_x=scale_x, scale_y=scale_y))
                     for row in crop_rows
                 ]
                 matching_rows = [row for row, matched, _, _ in matches_with_coverage if matched]
@@ -939,7 +980,7 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
             for row in crop_rows:
                 if gt["has_insect"] and instances:
                     is_positive_gt, coverage, best_inst = crop_matches_gt_instances(
-                        row, instances
+                        row, instances, scale_x=scale_x, scale_y=scale_y
                     )
                     gt_x = best_inst["x"]
                     gt_y = best_inst["y"]
@@ -982,11 +1023,22 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
                         shutil.copy2(src_path, category_dirs[result] / src_path.name)
                         copied_crops += 1
 
+                try:
+                    scaled_x1 = round(float(row["x1"]) * scale_x, 2)
+                    scaled_y1 = round(float(row["y1"]) * scale_y, 2)
+                    scaled_x2 = round(float(row["x2"]) * scale_x, 2)
+                    scaled_y2 = round(float(row["y2"]) * scale_y, 2)
+                except (KeyError, TypeError, ValueError):
+                    scaled_x1 = row.get("x1", "")
+                    scaled_y1 = row.get("y1", "")
+                    scaled_x2 = row.get("x2", "")
+                    scaled_y2 = row.get("y2", "")
+
                 writer.writerow({
                     "frame_id": frame_id,
                     "crop_filename": row.get("crop_filename", ""),
-                    "x1": row.get("x1", ""), "y1": row.get("y1", ""),
-                    "x2": row.get("x2", ""), "y2": row.get("y2", ""),
+                    "x1": scaled_x1, "y1": scaled_y1,
+                    "x2": scaled_x2, "y2": scaled_y2,
                     "gt_has_insect": gt["has_insect"],
                     "gt_x": gt_x,
                     "gt_y": gt_y,
@@ -1008,7 +1060,10 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
     crop_auroc = compute_auroc(auroc_labels, auroc_scores)
     detection_recall = safe_ratio(insect_frames_with_crop, insect_frames)
 
-    print(f"Evaluated frames: {len(metadata_by_frame)} | Overlap >= {MIN_GT_OVERLAP:.2f}")
+    print(
+        f"Evaluated frames: {len(metadata_by_frame)} | Overlap >= {MIN_GT_OVERLAP:.2f} | "
+        f"Box scale: ({scale_x:.3f}x, {scale_y:.3f}y)"
+    )
 
     print("\nDETECTION")
     print(f"GT insect frames: {insect_frames} | Matched: {insect_frames_with_crop} ({percent(detection_recall)}) | Missed: {insect_frames - insect_frames_with_crop}")
@@ -1019,7 +1074,7 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
         f"Precision: {percent(crop_precision)} | Recall: {percent(crop_recall)} | "
         f"F1: {percent(crop_f1)} | Accuracy: {percent(crop_accuracy)} | AUROC: {percent(crop_auroc)}"
     )
-    print(f"Model: {CLS_MODEL_NAME}")
+    print(f"Model: {model_name}")
     print(f"Sorted crops: {copied_crops} -> {eval_crops_dir}")
     print(f"CSV report: {evaluation_path}")
 
@@ -1044,7 +1099,7 @@ def run_stage2(video_path: Path, gt_path: Path) -> dict:
 
 
 # =============================================================================
-# MULTI-VIDEO SUMMARY REPORTING (PER-VIDEO + OVERALL)
+# MULTI-VIDEO & 4-COMBINATION SUMMARY REPORTING
 # =============================================================================
 
 def macro_avg(values: list[float | None]) -> float | None:
@@ -1052,8 +1107,8 @@ def macro_avg(values: list[float | None]) -> float | None:
     return sum(valid) / len(valid) if valid else None
 
 
-def print_and_save_summary(results: list[dict], output_csv: Path) -> None:
-    model_name = str(CLS_MODEL_NAME)
+def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Path) -> None:
+    model_name_str = str(model_name)
     width = 166
     print("\n" + "=" * width)
     print("PER-VIDEO & FINAL AGGREGATED EVALUATION SUMMARY")
@@ -1144,7 +1199,7 @@ def print_and_save_summary(results: list[dict], output_csv: Path) -> None:
         f"{percent(no_weight_f1):>7} | {percent(no_weight_acc):>7} | {percent(no_weight_auroc):>7}"
     )
     print("=" * width)
-    print(f"Model Used: {model_name}")
+    print(f"Model Used: {model_name_str}")
     print(
         f"Stage 1 Overall Precision: {percent(weighted_s1_prec)} | "
         f"Stage 2 Detection Recall: {tot_det_matched}/{tot_det_gt} ({percent(weighted_det_rec)}) | "
@@ -1166,12 +1221,12 @@ def print_and_save_summary(results: list[dict], output_csv: Path) -> None:
         writer.writeheader()
         for r in results:
             row_data = {k: r.get(k, "") for k in fieldnames}
-            row_data["model"] = model_name
+            row_data["model"] = model_name_str
             writer.writerow(row_data)
 
         writer.writerow({
             "video": "OVERALL_WEIGHTED",
-            "model": model_name,
+            "model": model_name_str,
             "processed_frames": tot_frames if tot_frames is not None else "",
             "infer_time_sec": round(tot_inf_time, 3) if tot_inf_time is not None else "",
             "infer_fps": round(overall_inf_fps, 2) if overall_inf_fps is not None else "",
@@ -1194,7 +1249,7 @@ def print_and_save_summary(results: list[dict], output_csv: Path) -> None:
         })
         writer.writerow({
             "video": "OVERALL_NO_WEIGHT",
-            "model": model_name,
+            "model": model_name_str,
             "infer_fps": round(no_weight_inf_fps, 2) if no_weight_inf_fps is not None else "",
             "stream_fps": round(no_weight_str_fps, 2) if no_weight_str_fps is not None else "",
             "stage1_precision": no_weight_s1_prec,
@@ -1208,57 +1263,82 @@ def print_and_save_summary(results: list[dict], output_csv: Path) -> None:
         })
 
     print(f"Saved multi-video summary CSV -> {output_csv}\n")
-def main() -> None:
-    args = parse_args()
-    items = discover_video_items(all_video=args.all_video, no_seg=args.no_seg)
-
-    mode_scope = "ALL VIDEOS" if args.all_video else "FIRST VIDEO ONLY"
-    mode_seg = "FULL VIDEO (--no-seg)" if args.no_seg else "SEGMENTS ONLY"
-    print(f"\nMode: {mode_scope} | {mode_seg}")
-    print(f"Evaluating {len(items)} video(s):")
-    for item in items:
-        seg_info = f", Segments: {item['segments_path'].name}" if item["segments_path"] else ""
-        print(f"  - {item['video_path'].parent.name}/{item['video_path'].name} (GT: {item['gt_path'].name}{seg_info})")
-
-    all_results: list[dict] = []
-
-    for idx, item in enumerate(items, start=1):
-        video_path: Path = item["video_path"]
-        gt_path: Path = item["gt_path"]
-        segments: list[dict] | None = item["segments"]
-
-        print("\n" + "#" * 72)
-        print(f"[{idx}/{len(items)}] EVALUATING: {video_path.stem}")
-        print("#" * 72)
-
-        timing_stats: dict = {}
-        evaluated_raw_frames: set[int] | None = None
-
-        if segments is not None:
-            if not SKIP_EXTRACT:
-                timing_stats, evaluated_raw_frames = run_segmented_video_extraction(
-                    video_path, segments
-                )
-            else:
-                evaluated_raw_frames = build_evaluated_raw_frames_from_segments(
-                    video_path, segments
-                )
-        elif not SKIP_EXTRACT:
-            timing_stats = run_video_extraction(video_path)
-
-        s1_stats = run_stage1(video_path, gt_path, evaluated_raw_frames=evaluated_raw_frames)
-        s2_stats = run_stage2(video_path, gt_path)
-
-        all_results.append({
-            "video": video_path.stem,
-            **timing_stats,
-            **s1_stats,
-            **s2_stats,
-        })
-
-    summary_csv_path = BASE_OUTPUT_DIR / "All_Videos_Evaluation_Summary.csv"
-    print_and_save_summary(all_results, summary_csv_path)
-
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    model_name: Path = args.model
+    items = discover_video_items(all_video=args.all_video, no_seg=args.no_seg)
+
+    completed_runs: list[tuple[bool, str, list[dict], Path]] = []
+
+    # Run two evaluation passes: full-resolution crops (True) vs. downscaled crops (False)
+    for high_quality_crop in (True, False):
+        run_tag = "hq1" if high_quality_crop else "hq0"
+        mode_desc = "Full Video (--no-seg)" if args.no_seg else "Segments Only"
+        print("\n" + "*" * 80)
+        print(
+            f"RUN: high_quality_crop={high_quality_crop} ({run_tag}) | "
+            f"Mode: {mode_desc} | Videos: {len(items)} | Model: {model_name}"
+        )
+        print("*" * 80)
+
+        all_results: list[dict] = []
+
+        for item in items:
+            video_path: Path = item["video_path"]
+            gt_path: Path = item["gt_path"]
+            segments: list[dict] | None = item["segments"]
+
+            # 1. Extract frames and crops (segmented vs. full video)
+            if segments is not None:
+                if not SKIP_EXTRACT:
+                    timing_stats, evaluated_raw_frames = run_segmented_video_extraction(
+                        video_path,
+                        segments,
+                        model_name=model_name,
+                        high_quality_crop=high_quality_crop,
+                        rgb_crop=0
+                    )
+                else:
+                    timing_stats = {}
+                    evaluated_raw_frames = build_evaluated_raw_frames_from_segments(
+                        video_path, segments
+                    )
+            else:
+                evaluated_raw_frames = None  # Evaluate across the complete video
+                if not SKIP_EXTRACT:
+                    timing_stats = run_video_extraction(
+                        video_path,
+                        model_name=model_name,
+                        high_quality_crop=high_quality_crop,
+                    )
+                else:
+                    timing_stats = {}
+
+            # 2. Evaluate Stage 1 (frame-level motion detection) and Stage 2 (crop classification)
+            s1_stats = run_stage1(video_path, gt_path, evaluated_raw_frames=evaluated_raw_frames)
+            s2_stats = run_stage2(video_path, gt_path, model_name=model_name)
+
+            all_results.append({
+                "video": video_path.stem,
+                **timing_stats,
+                **s1_stats,
+                **s2_stats,
+            })
+
+        summary_csv_path = BASE_OUTPUT_DIR / f"All_Videos_Evaluation_Summary_{run_tag}.csv"
+        completed_runs.append((high_quality_crop, run_tag, all_results, summary_csv_path))
+
+    # 3. Print both summary tables together at the end, clearly labeled by crop quality
+    print("\n" + "#" * 166)
+    print("FINAL SIDE-BY-SIDE SUMMARY TABLES (FULL CROP vs. DOWNSCALED CROP)")
+    print("#" * 166)
+
+    for high_quality_crop, run_tag, all_results, summary_csv_path in completed_runs:
+        mode_label = (
+            "HIGH_QUALITY_CROP = True  (Full-Resolution Crops)"
+            if high_quality_crop
+            else "HIGH_QUALITY_CROP = False (Downscaled Crops)"
+        )
+        print(f"\n>>> CONFIG [{run_tag.upper()}]: {mode_label}")
+        print_and_save_summary(all_results, summary_csv_path, model_name=model_name)
