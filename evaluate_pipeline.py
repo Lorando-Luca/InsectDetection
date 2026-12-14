@@ -1,14 +1,19 @@
 import argparse
 import csv
-import re
 import shutil
-import subprocess
-import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
 import cv2
+from pipeline_core import DEFAULT_DOWNSCALE_RATIO
+from video_extractor import (
+    BASE_OUTPUT_DIR,
+    USE_HIGH_QUALITY_CROP,
+    resolve_model_paths,
+    run_camera_pipeline,
+    should_keep_frame,
+)
 
 
 # =============================================================================
@@ -16,19 +21,20 @@ import cv2
 # =============================================================================
 
 INPUT_DIR = Path(__file__).resolve().parent / "InputVideo"
-BASE_OUTPUT_DIR = Path(__file__).resolve().parent / "ProcessedFrames"
-EXTRACTOR_SCRIPT = Path(__file__).resolve().parent / "video_extractor.py"
 
-DEFAULT_CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary"
+DEFAULT_CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary_rgb"
 
 TARGET_FPS = 20.0
 START_SEC = 0.0
 SKIP_EXTRACT = False
+SINGLE_RUN = False  # True = run a single pass using SINGLE_RUN_HQ_CROP; False = compare True vs False
+SINGLE_RUN_HQ_CROP = USE_HIGH_QUALITY_CROP
+
 POSITIVE_THRESHOLD: float | None = None
 MIN_GT_OVERLAP = 0.25
-MISSING_FRAME_BOX_SIZE = 64
 GT_BOX_SIZE = 64
 SEGMENT_EXTRA_PAD_FRAMES = 3
+BATCH_SIZE = 3
 
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".h264")
 
@@ -37,11 +43,19 @@ VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".h264")
 # CLI ARGUMENTS
 # =============================================================================
 
+def str_to_bool(value: str) -> bool:
+    s = str(value).strip().lower()
+    if s in {"true", "1", "yes", "y"}:
+        return True
+    if s in {"false", "0", "no", "n"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got '{value}'.")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate video extraction, Stage 1 frame detection, and Stage 2 crop classification "
-            "across all 4 (high_quality_crop, rgb_crop) combinations on the first video with segments."
+            "Evaluate video extraction, Stage 1 frame detection, and Stage 2 crop classification."
         )
     )
     parser.add_argument(
@@ -53,8 +67,32 @@ def parse_args() -> argparse.Namespace:
         help="Run on the full video without segment filtering (default: segments only).",
     )
     parser.add_argument(
+        "--single-run",
+        type=str_to_bool,
+        nargs="?",
+        const=True,
+        default=SINGLE_RUN,
+        help=f"Run a single pass instead of comparing HQ_CROP True vs False (default: {SINGLE_RUN}).",
+    )
+    parser.add_argument(
+        "--hq-crop",
+        type=str_to_bool,
+        nargs="?",
+        const=True,
+        default=SINGLE_RUN_HQ_CROP,
+        help=f"High-quality crop mode used when --single-run is enabled (default: {SINGLE_RUN_HQ_CROP}).",
+    )
+    parser.add_argument(
         "--model", type=Path, default=DEFAULT_CLS_MODEL_NAME,
         help=f"Classifier model path relative to the models directory (default: {DEFAULT_CLS_MODEL_NAME}).",
+    )
+    parser.add_argument(
+        "--rgb-crop",
+        type=str_to_bool,
+        nargs="?",
+        const=True,
+        default=True,
+        help="Extract RGB color crops instead of grayscale: true/false (default: True).",
     )
     return parser.parse_args()
 
@@ -102,7 +140,6 @@ def discover_video_items(all_video: bool, no_seg: bool) -> list[dict]:
     for folder in subfolders:
         stem = folder.name
 
-        # 1. Find video file in subfolder
         matched_video: Path | None = None
         for ext in VIDEO_EXTENSIONS:
             candidate = folder / f"{stem}{ext}"
@@ -121,7 +158,6 @@ def discover_video_items(all_video: bool, no_seg: bool) -> list[dict]:
             print(f"[SKIPPED] {stem}: No video file found inside {folder}")
             continue
 
-        # 2. Skip if GT CSV is missing or has no insect annotations
         gt_csv = folder / f"{stem}_gt.csv"
         if not gt_csv.is_file():
             print(f"[SKIPPED] {stem}: Missing GT file ({gt_csv.name})")
@@ -130,7 +166,6 @@ def discover_video_items(all_video: bool, no_seg: bool) -> list[dict]:
             print(f"[SKIPPED] {stem}: GT file has no insect annotations ({gt_csv.name})")
             continue
 
-        # 3. Skip if segments CSV is missing/empty when segment filtering is enabled
         segments: list[dict] | None = None
         segments_csv = folder / f"{stem}_segments.csv"
         if use_segments:
@@ -149,7 +184,6 @@ def discover_video_items(all_video: bool, no_seg: bool) -> list[dict]:
             "segments": segments,
         })
 
-        # Default mode (no --all-video): stop once the first valid video is found
         if not all_video:
             break
 
@@ -167,7 +201,7 @@ def run_video_extraction(
     high_quality_crop: bool = True,
     rgb_crop: bool = True,
 ) -> dict:
-    """Run video_extractor.py with save_raw=false and save_high_conf=false, capturing time & FPS."""
+    """Run run_camera_pipeline directly without saving raw or annotated frames."""
     limit_label = f"MAX {max_frames} FRAMES" if max_frames is not None else "FULL VIDEO"
     print("\n" + "=" * 72)
     print(
@@ -176,83 +210,44 @@ def run_video_extraction(
     )
     print("=" * 72)
 
-    if not EXTRACTOR_SCRIPT.exists():
-        raise FileNotFoundError(f"Extractor script not found: {EXTRACTOR_SCRIPT}")
-
-    cmd = [
-        sys.executable,
-        str(EXTRACTOR_SCRIPT),
-        "--simulate", "1",
-        "--video", str(video_path),
-        "--model", str(model_name),
-        "--start-sec", str(START_SEC),
-        "--fps", str(TARGET_FPS),
-        "--save-raw", "false",
-        "--save-high-conf", "false",
-        "--high-quality-crop", str(high_quality_crop).lower(),
-        "--rgb-crop", str(rgb_crop).lower(),
-    ]
-    if start_frame is not None:
-        cmd.extend(["--start-frame", str(start_frame)])
-    if max_frames is not None:
-        cmd.extend(["--max-frames", str(max_frames)])
+    model_subpath, weights_path = resolve_model_paths(model_name)
 
     t_start = time.perf_counter()
-    output_lines: list[str] = []
-
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
+    stats = run_camera_pipeline(
+        simulate_video=True,
+        video_path=str(video_path),
+        start_sec=START_SEC,
+        start_frame=start_frame,
+        max_frames=max_frames,
+        model_subpath=model_subpath,
+        weights_path=weights_path,
+        save_high_conf=False,
+        target_fps=TARGET_FPS,
+        save_raw=False,
+        save_annotated=False,
+        high_quality_crop=high_quality_crop,
+        rgb_crop=rgb_crop,
     )
-    assert process.stdout is not None
-    for line in process.stdout:
-        print(line, end="", flush=True)
-        output_lines.append(line)
-
-    return_code = process.wait()
     wall_time = time.perf_counter() - t_start
-    if return_code != 0:
-        raise subprocess.CalledProcessError(return_code, cmd)
 
-    full_output = "".join(output_lines)
+    if isinstance(stats, dict):
+        return stats
 
-    processed_frames: int | None = None
-    m_done = re.search(r"\[PIPELINE\] Done .*?Processed:\s*(\d+)\s*frames", full_output)
-    if m_done:
-        processed_frames = int(m_done.group(1))
-
-    infer_time: float | None = None
-    infer_fps: float | None = None
-    frame_proc_time: float | None = None
-    cls_time: float | None = None
-    run_time: float | None = wall_time
-    stream_fps: float | None = (processed_frames / wall_time) if (processed_frames and wall_time > 0) else None
-
-    m_timing = re.search(
-        r"\[TIMING\]\s+Total Inference Time:\s*([\d.]+)s\s*\(([\d.]+)\s*FPS\)\s*"
-        r"\[FrameProc:\s*([\d.]+)s\s*\|\s*Cls:\s*([\d.]+)s\]\s*\|\s*"
-        r"Total Run Time:\s*([\d.]+)s\s*\(~([\d.]+)\s*FPS\)",
-        full_output,
-    )
-    if m_timing:
-        infer_time = float(m_timing.group(1))
-        infer_fps = float(m_timing.group(2))
-        frame_proc_time = float(m_timing.group(3))
-        cls_time = float(m_timing.group(4))
-        run_time = float(m_timing.group(5))
-        stream_fps = float(m_timing.group(6))
+    output_dir = BASE_OUTPUT_DIR / video_path.stem
+    log_path = output_dir / "Classification_Log.txt"
+    processed_frames = 0
+    if log_path.exists():
+        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.startswith("[Batch #")]
+        processed_frames = len(lines) * BATCH_SIZE
 
     return {
-        "processed_frames": processed_frames,
-        "infer_time_sec": infer_time,
-        "infer_fps": infer_fps,
-        "frame_proc_time_sec": frame_proc_time,
-        "cls_time_sec": cls_time,
-        "run_time_sec": run_time,
-        "stream_fps": stream_fps,
+        "processed_frames": processed_frames or None,
+        "infer_time_sec": None,
+        "infer_fps": None,
+        "frame_proc_time_sec": None,
+        "cls_time_sec": None,
+        "run_time_sec": wall_time,
+        "stream_fps": (processed_frames / wall_time) if (processed_frames and wall_time > 0) else None,
     }
 
 
@@ -265,7 +260,7 @@ def compute_segment_sampled_max_frames(
     """Convert a raw-frame segment duration into sampled-frame count with extra padding, aligned to BATCH_SIZE (3)."""
     effective_fps = source_fps if (target_fps <= 0 or target_fps > source_fps) else target_fps
     sampled_duration = int(round(duration_frames * (effective_fps / source_fps))) + extra_pad_frames
-    return max(3, ((sampled_duration + 2) // 3) * 3)
+    return max(BATCH_SIZE, ((sampled_duration + (BATCH_SIZE - 1)) // BATCH_SIZE) * BATCH_SIZE)
 
 
 def build_evaluated_raw_frames_from_segments(
@@ -310,9 +305,8 @@ def run_segmented_video_extraction(
     rgb_crop: bool = True,
 ) -> tuple[dict, set[int]]:
     """
-    Run video_extractor.py once per segment in <video>_segments.csv, merge all
-    outputs into ProcessedFrames/<video_name>, and return aggregated timing stats
-    and the set of evaluated raw frames.
+    Run extraction once per segment in <video>_segments.csv, merge all crops and
+    metadata into ProcessedFrames/<video_name>, and return timing stats and evaluated frames.
     """
     video_name = video_path.stem
     output_dir = BASE_OUTPUT_DIR / video_name
@@ -320,7 +314,6 @@ def run_segmented_video_extraction(
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
 
-    (staging_dir / "ProcessedFrame_Output").mkdir(parents=True, exist_ok=True)
     (staging_dir / "Crops_Output").mkdir(parents=True, exist_ok=True)
     merged_rows: list[dict] = []
     metadata_fields: list[str] = [
@@ -334,6 +327,7 @@ def run_segmented_video_extraction(
     tot_fp_time = 0.0
     tot_cls_time = 0.0
     tot_run_time = 0.0
+    has_inf_time = False
 
     cap = cv2.VideoCapture(str(video_path))
     source_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -360,13 +354,13 @@ def run_segmented_video_extraction(
         )
 
         tot_processed += stats.get("processed_frames") or 0
-        tot_inf_time += stats.get("infer_time_sec") or 0.0
+        if stats.get("infer_time_sec") is not None:
+            has_inf_time = True
+            tot_inf_time += stats["infer_time_sec"]
         tot_fp_time += stats.get("frame_proc_time_sec") or 0.0
         tot_cls_time += stats.get("cls_time_sec") or 0.0
         tot_run_time += stats.get("run_time_sec") or 0.0
 
-        for png in (output_dir / "ProcessedFrame_Output").glob("*.png"):
-            shutil.copy2(png, staging_dir / "ProcessedFrame_Output" / png.name)
         for png in (output_dir / "Crops_Output").glob("*.png"):
             shutil.copy2(png, staging_dir / "Crops_Output" / png.name)
 
@@ -388,13 +382,13 @@ def run_segmented_video_extraction(
 
     evaluated_raw_frames = build_evaluated_raw_frames_from_segments(video_path, segments)
     timing = {
-        "processed_frames": tot_processed,
-        "infer_time_sec": tot_inf_time,
-        "infer_fps": (tot_processed / tot_inf_time) if tot_inf_time > 0 else None,
-        "frame_proc_time_sec": tot_fp_time,
-        "cls_time_sec": tot_cls_time,
+        "processed_frames": tot_processed or None,
+        "infer_time_sec": tot_inf_time if has_inf_time else None,
+        "infer_fps": (tot_processed / tot_inf_time) if (has_inf_time and tot_processed and tot_inf_time > 0) else None,
+        "frame_proc_time_sec": tot_fp_time if has_inf_time else None,
+        "cls_time_sec": tot_cls_time if has_inf_time else None,
         "run_time_sec": tot_run_time,
-        "stream_fps": (tot_processed / tot_run_time) if tot_run_time > 0 else None,
+        "stream_fps": (tot_processed / tot_run_time) if (tot_processed and tot_run_time > 0) else None,
     }
     return timing, evaluated_raw_frames
 
@@ -447,6 +441,10 @@ def fmt_sec(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.2f}s"
 
 
+def fmt_ms(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f}ms"
+
+
 def fmt_fps(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.1f}"
 
@@ -473,17 +471,8 @@ def make_gt_area(
 
 
 # =============================================================================
-# STAGE 1 - FRAME-LEVEL EVALUATION
+# STAGE 1 - FRAME-LEVEL EVALUATION (FROM CROPS_METADATA.CSV, NO FRAME SAVING)
 # =============================================================================
-
-def should_keep_frame(raw_idx: int, source_fps: float, target_fps: float, last_bucket: int) -> tuple[bool, int]:
-    if target_fps <= 0 or target_fps >= source_fps:
-        return True, raw_idx
-    bucket = int((raw_idx * target_fps) / source_fps)
-    if bucket > last_bucket:
-        return True, bucket
-    return False, last_bucket
-
 
 def build_sampled_raw_frame_ids(video_path: Path) -> tuple[set[int], int]:
     cap = cv2.VideoCapture(str(video_path))
@@ -515,24 +504,18 @@ def build_sampled_raw_frame_ids(video_path: Path) -> tuple[set[int], int]:
     return sampled_raw_frames, start_raw_frame
 
 
-def get_processed_frame_ids(processed_folder: Path) -> set[int]:
-    """Extract original-video frame IDs from saved processed-frame filenames."""
-    if not processed_folder.exists():
-        raise FileNotFoundError(f"ProcessedFrame_Output folder not found: {processed_folder}")
+def get_detected_frame_ids_from_metadata(metadata_path: Path) -> set[int]:
+    """Extract all frame IDs (prev, curr, next) with detected crops directly from Crops_Metadata.csv."""
+    if not metadata_path.exists():
+        raise FileNotFoundError(f"Crops_Metadata.csv not found: {metadata_path}")
 
-    triple_pattern = re.compile(r"(?:^|_)frame_(\d+)_(\d+)_(\d+)(?:_|\.png$)")
-    single_pattern = re.compile(r"(?:^|_)frame_(\d+)(?:_|\.png$)")
     ids: set[int] = set()
-
-    for img_path in processed_folder.glob("*.png"):
-        triple_match = triple_pattern.search(img_path.name)
-        if triple_match:
-            ids.update(int(g) for g in triple_match.groups())
-            continue
-        single_match = single_pattern.search(img_path.name)
-        if single_match:
-            ids.add(int(single_match.group(1)))
-
+    with metadata_path.open("r", newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            for col in ("prev_frame_id", "frame_id", "next_frame_id"):
+                val = str(row.get(col, "")).strip()
+                if val:
+                    ids.add(int(val))
     return ids
 
 
@@ -568,72 +551,6 @@ def load_insect_gt(csv_path: Path) -> dict[int, list[dict]]:
     return insect_entries
 
 
-def find_raw_frame_image(raw_frames_dir: Path, video_name: str, raw_frame_id: int) -> Path | None:
-    candidates = [
-        raw_frames_dir / f"{video_name}_frame_{raw_frame_id:06d}.png",
-        raw_frames_dir / f"frame_{raw_frame_id:06d}.png",
-    ]
-    for path in candidates:
-        if path.exists():
-            return path
-    return None
-
-
-def save_missing_frames_with_boxes(
-    missing_raw_frames: list[int],
-    insect_entries: dict[int, list[dict]],
-    raw_frames_dir: Path,
-    out_dir: Path,
-    video_name: str,
-) -> int:
-    """Save boxed missing frames if RawFrames_Output exists; otherwise return 0 cleanly."""
-    if not raw_frames_dir.exists():
-        return 0
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for old_img in out_dir.glob("*.png"):
-        old_img.unlink()
-
-    if not missing_raw_frames:
-        return 0
-
-    half = max(1, MISSING_FRAME_BOX_SIZE // 2)
-
-    for rf in missing_raw_frames:
-        raw_img_path = find_raw_frame_image(raw_frames_dir, video_name, rf)
-        if raw_img_path is None:
-            continue
-
-        img = cv2.imread(str(raw_img_path))
-        if img is None:
-            continue
-
-        h, w = img.shape[:2]
-        for entry in insect_entries.get(rf, []):
-            cx, cy = entry["x"], entry["y"]
-            if entry["box"] is not None:
-                bx1, by1, bx2, by2 = entry["box"]
-                x1 = max(0, int(round(bx1)))
-                y1 = max(0, int(round(by1)))
-                x2 = min(w - 1, int(round(bx2)))
-                y2 = min(h - 1, int(round(by2)))
-            else:
-                x1 = max(0, int(round(cx)) - half)
-                y1 = max(0, int(round(cy)) - half)
-                x2 = min(w - 1, int(round(cx)) + half)
-                y2 = min(h - 1, int(round(cy)) + half)
-
-            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
-            label = f"gt={rf} ({int(round(cx))},{int(round(cy))})"
-            text_y = y1 - 8 if y1 - 8 > 15 else min(h - 5, y2 + 18)
-            cv2.putText(img, label, (x1, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
-
-        out_path = out_dir / f"{video_name}_frame_{rf:06d}_gt{rf}.png"
-        cv2.imwrite(str(out_path), img)
-
-    return len(list(out_dir.glob("*.png")))
-
-
 def run_stage1(
     video_path: Path,
     gt_path: Path,
@@ -641,17 +558,15 @@ def run_stage1(
 ) -> dict:
     video_name = video_path.stem
     print("\n" + "=" * 72)
-    print(f"STAGE 1 [{video_name}] - FRAME-LEVEL DETECTION / SAVED-FRAME EVALUATION")
+    print(f"STAGE 1 [{video_name}] - FRAME-LEVEL DETECTION EVALUATION")
     print("=" * 72)
 
     output_dir = BASE_OUTPUT_DIR / video_name
-    raw_frames_dir = output_dir / "RawFrames_Output"
-    processed_dir = output_dir / "ProcessedFrame_Output"
-    missing_out_dir = output_dir / "Missing_GT_Frames"
+    metadata_path = output_dir / "Crops_Metadata.csv"
 
     sampled_raw_frames, start_raw_frame = build_sampled_raw_frame_ids(video_path)
-    processed_frame_ids = get_processed_frame_ids(processed_dir)
-    processed_raw_frames = processed_frame_ids & sampled_raw_frames
+    detected_frame_ids = get_detected_frame_ids_from_metadata(metadata_path)
+    processed_raw_frames = detected_frame_ids & sampled_raw_frames
 
     insect_entries = load_insect_gt(gt_path)
     insect_frames = set(insect_entries.keys())
@@ -681,32 +596,23 @@ def run_stage1(
             and frame_id not in processed_raw_frames
         ]
 
-    correctly_saved_tp = sum(1 for rf in eval_processed_frames if rf in insect_frames)
+    correctly_detected_tp = sum(1 for rf in eval_processed_frames if rf in insect_frames)
     without_insect_fp = sum(1 for rf in eval_processed_frames if rf not in insect_frames)
 
-    saved_box_count = save_missing_frames_with_boxes(
-        missing_raw_frames=missing_raw_frames,
-        insect_entries=insect_entries,
-        raw_frames_dir=raw_frames_dir,
-        out_dir=missing_out_dir,
-        video_name=video_name,
-    )
-
-    s1_recall = safe_ratio(correctly_saved_tp, correctly_saved_tp + len(missing_raw_frames))
-    s1_precision = safe_ratio(correctly_saved_tp, correctly_saved_tp + without_insect_fp)
+    s1_recall = safe_ratio(correctly_detected_tp, correctly_detected_tp + len(missing_raw_frames))
+    s1_precision = safe_ratio(correctly_detected_tp, correctly_detected_tp + without_insect_fp)
 
     print(
         f"GT/source frame alignment: absolute video frame IDs | Start frame: {eval_start} | "
         f"Last evaluated frame: {eval_end_raw_frame}\n"
         f"Missed insect frames (FN): {len(missing_raw_frames)} | "
         f"Frames without insect (FP): {without_insect_fp} | "
-        f"Correctly saved frames (TP): {correctly_saved_tp} | "
-        f"Recall: {percent(s1_recall)} | Precision: {percent(s1_precision)}\n"
-        f"Boxed images saved: {saved_box_count}"
+        f"Correctly detected frames (TP): {correctly_detected_tp} | "
+        f"Recall: {percent(s1_recall)} | Precision: {percent(s1_precision)}"
     )
 
     return {
-        "stage1_tp": correctly_saved_tp,
+        "stage1_tp": correctly_detected_tp,
         "stage1_fp": without_insect_fp,
         "stage1_fn": len(missing_raw_frames),
         "stage1_recall": s1_recall,
@@ -765,14 +671,8 @@ def load_ground_truth(
     return ground_truth, used_precomputed_boxes
 
 
-def is_missing_gt_frames_reference(filename: str) -> bool:
-    """Reject any metadata path that points into Stage 1's Missing_GT_Frames folder."""
-    normalized = filename.replace("\\", "/")
-    return "Missing_GT_Frames" in Path(normalized).parts
-
-
-def load_crop_metadata(csv_path: Path) -> tuple[dict[int, list[dict]], int, int]:
-    """Load classified crop rows only from Crops_Metadata.csv."""
+def load_crop_metadata(csv_path: Path) -> tuple[dict[int, list[dict]], int]:
+    """Load classified crop rows from Crops_Metadata.csv."""
     if not csv_path.exists():
         raise FileNotFoundError(
             f"Crop metadata not found: {csv_path}\n"
@@ -781,7 +681,6 @@ def load_crop_metadata(csv_path: Path) -> tuple[dict[int, list[dict]], int, int]
 
     frames: dict[int, list[dict]] = defaultdict(list)
     skipped_placeholders = 0
-    skipped_missing_gt_refs = 0
 
     with csv_path.open("r", newline="", encoding="utf-8-sig") as handle:
         for row in csv.DictReader(handle):
@@ -796,13 +695,9 @@ def load_crop_metadata(csv_path: Path) -> tuple[dict[int, list[dict]], int, int]
                 skipped_placeholders += 1
                 continue
 
-            if is_missing_gt_frames_reference(crop_filename):
-                skipped_missing_gt_refs += 1
-                continue
-
             frames[frame_id].append(row)
 
-    return dict(frames), skipped_placeholders, skipped_missing_gt_refs
+    return dict(frames), skipped_placeholders
 
 
 def get_video_dimensions(video_path: Path) -> tuple[int | None, int | None]:
@@ -813,18 +708,6 @@ def get_video_dimensions(video_path: Path) -> tuple[int | None, int | None]:
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
     return (width or None), (height or None)
-
-
-def get_processed_frame_dimensions(processed_dir: Path) -> tuple[int | None, int | None]:
-    """Return (width, height) of the saved processed frames to detect downscaled crop coordinates."""
-    if not processed_dir.exists():
-        return None, None
-    for img_path in processed_dir.glob("*.png"):
-        img = cv2.imread(str(img_path))
-        if img is not None:
-            h, w = img.shape[:2]
-            return (w or None), (h or None)
-    return None, None
 
 
 def crop_gt_coverage(
@@ -916,7 +799,12 @@ def prepare_evaluated_crop_dirs(eval_crops_dir: Path) -> dict[str, Path]:
     return category_dirs
 
 
-def run_stage2(video_path: Path, gt_path: Path, model_name: Path) -> dict:
+def run_stage2(
+    video_path: Path,
+    gt_path: Path,
+    model_name: Path,
+    high_quality_crop: bool = True,
+) -> dict:
     video_name = video_path.stem
     print("\n" + "=" * 72)
     print(f"STAGE 2 [{video_name}] - CROP-LEVEL CLASSIFICATION EVALUATION")
@@ -934,17 +822,20 @@ def run_stage2(video_path: Path, gt_path: Path, model_name: Path) -> dict:
     eval_crops_dir = metadata_path.parent / "Evaluated_Crops"
     category_dirs = prepare_evaluated_crop_dirs(eval_crops_dir)
     frame_width, frame_height = get_video_dimensions(video_path)
-    proc_width, proc_height = get_processed_frame_dimensions(metadata_path.parent / "ProcessedFrame_Output")
 
-    scale_x = (frame_width / proc_width) if (frame_width and proc_width) else 1.0
-    scale_y = (frame_height / proc_height) if (frame_height and proc_height) else 1.0
+    if high_quality_crop:
+        scale_x = 1.0
+        scale_y = 1.0
+    else:
+        scale_x = 1.0 / DEFAULT_DOWNSCALE_RATIO
+        scale_y = 1.0 / DEFAULT_DOWNSCALE_RATIO
 
     gt_by_frame, _ = load_ground_truth(
         gt_path,
         frame_width=frame_width,
         frame_height=frame_height,
     )
-    metadata_by_frame, _, _ = load_crop_metadata(metadata_path)
+    metadata_by_frame, _ = load_crop_metadata(metadata_path)
 
     crop_tp = crop_fp = crop_fn = crop_tn = crop_unclassified = 0
     copied_crops = 0
@@ -1099,7 +990,7 @@ def run_stage2(video_path: Path, gt_path: Path, model_name: Path) -> dict:
 
 
 # =============================================================================
-# MULTI-VIDEO & 4-COMBINATION SUMMARY REPORTING
+# MULTI-VIDEO & COMBINATION SUMMARY REPORTING
 # =============================================================================
 
 def macro_avg(values: list[float | None]) -> float | None:
@@ -1109,30 +1000,44 @@ def macro_avg(values: list[float | None]) -> float | None:
 
 def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Path) -> None:
     model_name_str = str(model_name)
-    width = 166
+    width = 160
     print("\n" + "=" * width)
     print("PER-VIDEO & FINAL AGGREGATED EVALUATION SUMMARY")
     print("=" * width)
 
     header = (
-        f"{'Video':<19} | {'Frames':>6} | {'Inf Time':>8} | {'Inf FPS':>7} | "
+        f"{'Video':<19} | {'Frames':>6} | {'Inf Time':>8} | {'Batch Inf':>9} | {'Inf FPS':>7} | "
         f"{'Run Time':>8} | {'Strm FPS':>8} | {'St1 Prec':>8} | "
-        f"{'St1 Rec':>7} | {'Det Rec':>7} | {'Crop TP/FP/FN/TN':<18} | "
+        f"{'St1 Rec':>7} | {'Det Rec':>7} | "
         f"{'Prec':>7} | {'Rec':>7} | {'F1':>7} | {'Acc':>7} | {'AUROC':>7}"
     )
     print(header)
     print("-" * width)
 
+    batch_inf_times_ms: list[float] = []
+
     for r in results:
-        frames_str = str(r["processed_frames"]) if r.get("processed_frames") is not None else "n/a"
-        s2_counts = f"{r['crop_tp']}/{r['crop_fp']}/{r['crop_fn']}/{r['crop_tn']}"
+        frames = r.get("processed_frames")
+        inf_time = r.get("infer_time_sec")
+        frames_str = str(frames) if frames is not None else "n/a"
+
+        if frames and inf_time is not None:
+            num_batches = frames / BATCH_SIZE
+            avg_batch_ms = (inf_time / num_batches) * 1000.0
+            batch_inf_times_ms.append(avg_batch_ms)
+        else:
+            avg_batch_ms = None
+
+        r["avg_batch_infer_ms"] = round(avg_batch_ms, 3) if avg_batch_ms is not None else ""
+
         print(
-            f"{r['video']:<19} | {frames_str:>6} | {fmt_sec(r.get('infer_time_sec')):>8} | "
-            f"{fmt_fps(r.get('infer_fps')):>7} | {fmt_sec(r.get('run_time_sec')):>8} | "
-            f"{fmt_fps(r.get('stream_fps')):>8} | {percent(r['stage1_precision']):>8} | "
-            f"{percent(r['stage1_recall']):>7} | {percent(r['det_recall']):>7} | {s2_counts:<18} | "
-            f"{percent(r['crop_precision']):>7} | {percent(r['crop_recall']):>7} | "
-            f"{percent(r['crop_f1']):>7} | {percent(r['crop_accuracy']):>7} | {percent(r['crop_auroc']):>7}"
+            f"{r['video']:<19} | {frames_str:>6} | {fmt_sec(inf_time):>8} | "
+            f"{fmt_ms(avg_batch_ms):>9} | {fmt_fps(r.get('infer_fps')):>7} | "
+            f"{fmt_sec(r.get('run_time_sec')):>8} | {fmt_fps(r.get('stream_fps')):>8} | "
+            f"{percent(r['stage1_precision']):>8} | {percent(r['stage1_recall']):>7} | "
+            f"{percent(r['det_recall']):>7} | {percent(r['crop_precision']):>7} | "
+            f"{percent(r['crop_recall']):>7} | {percent(r['crop_f1']):>7} | "
+            f"{percent(r['crop_accuracy']):>7} | {percent(r['crop_auroc']):>7}"
         )
 
     valid_frames = [r["processed_frames"] for r in results if r.get("processed_frames") is not None]
@@ -1141,11 +1046,17 @@ def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Pa
     valid_inf_times = [r["infer_time_sec"] for r in results if r.get("infer_time_sec") is not None]
     tot_inf_time = sum(valid_inf_times) if valid_inf_times else None
     overall_inf_fps = (tot_frames / tot_inf_time) if (tot_frames and tot_inf_time and tot_inf_time > 0) else None
+    overall_batch_ms = (
+        (tot_inf_time / (tot_frames / BATCH_SIZE)) * 1000.0
+        if (tot_frames and tot_inf_time is not None and tot_frames > 0)
+        else None
+    )
 
     valid_run_times = [r["run_time_sec"] for r in results if r.get("run_time_sec") is not None]
     tot_run_time = sum(valid_run_times) if valid_run_times else None
     overall_str_fps = (tot_frames / tot_run_time) if (tot_frames and tot_run_time and tot_run_time > 0) else None
 
+    no_weight_batch_ms = macro_avg(batch_inf_times_ms)
     no_weight_inf_fps = macro_avg([r.get("infer_fps") for r in results])
     no_weight_str_fps = macro_avg([r.get("stream_fps") for r in results])
 
@@ -1186,17 +1097,21 @@ def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Pa
     print("-" * width)
     print(
         f"{'OVERALL (WEIGHTED)':<19} | {tot_frames_str:>6} | {fmt_sec(tot_inf_time):>8} | "
-        f"{fmt_fps(overall_inf_fps):>7} | {fmt_sec(tot_run_time):>8} | {fmt_fps(overall_str_fps):>8} | "
-        f"{percent(weighted_s1_prec):>8} | {percent(weighted_s1_rec):>7} | {percent(weighted_det_rec):>7} | "
-        f"{f'{tot_tp}/{tot_fp}/{tot_fn}/{tot_tn}':<18} | {percent(weighted_prec):>7} | {percent(weighted_rec):>7} | "
-        f"{percent(weighted_f1):>7} | {percent(weighted_acc):>7} | {percent(weighted_auroc):>7}"
+        f"{fmt_ms(overall_batch_ms):>9} | {fmt_fps(overall_inf_fps):>7} | "
+        f"{fmt_sec(tot_run_time):>8} | {fmt_fps(overall_str_fps):>8} | "
+        f"{percent(weighted_s1_prec):>8} | {percent(weighted_s1_rec):>7} | "
+        f"{percent(weighted_det_rec):>7} | {percent(weighted_prec):>7} | "
+        f"{percent(weighted_rec):>7} | {percent(weighted_f1):>7} | "
+        f"{percent(weighted_acc):>7} | {percent(weighted_auroc):>7}"
     )
     print(
         f"{'OVERALL (NO WEIGHT)':<19} | {'-':>6} | {'-':>8} | "
-        f"{fmt_fps(no_weight_inf_fps):>7} | {'-':>8} | {fmt_fps(no_weight_str_fps):>8} | "
-        f"{percent(no_weight_s1_prec):>8} | {percent(no_weight_s1_rec):>7} | {percent(no_weight_det_rec):>7} | "
-        f"{'-':<18} | {percent(no_weight_prec):>7} | {percent(no_weight_rec):>7} | "
-        f"{percent(no_weight_f1):>7} | {percent(no_weight_acc):>7} | {percent(no_weight_auroc):>7}"
+        f"{fmt_ms(no_weight_batch_ms):>9} | {fmt_fps(no_weight_inf_fps):>7} | "
+        f"{'-':>8} | {fmt_fps(no_weight_str_fps):>8} | "
+        f"{percent(no_weight_s1_prec):>8} | {percent(no_weight_s1_rec):>7} | "
+        f"{percent(no_weight_det_rec):>7} | {percent(no_weight_prec):>7} | "
+        f"{percent(no_weight_rec):>7} | {percent(no_weight_f1):>7} | "
+        f"{percent(no_weight_acc):>7} | {percent(no_weight_auroc):>7}"
     )
     print("=" * width)
     print(f"Model Used: {model_name_str}")
@@ -1208,8 +1123,8 @@ def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Pa
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
-        "video", "model", "processed_frames", "infer_time_sec", "infer_fps", "frame_proc_time_sec",
-        "cls_time_sec", "run_time_sec", "stream_fps",
+        "video", "model", "processed_frames", "infer_time_sec", "avg_batch_infer_ms",
+        "infer_fps", "frame_proc_time_sec", "cls_time_sec", "run_time_sec", "stream_fps",
         "stage1_precision", "stage1_recall",
         "gt_insect_frames_proc", "gt_insect_frames_matched", "det_recall",
         "crop_tp", "crop_fp", "crop_fn", "crop_tn",
@@ -1229,6 +1144,7 @@ def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Pa
             "model": model_name_str,
             "processed_frames": tot_frames if tot_frames is not None else "",
             "infer_time_sec": round(tot_inf_time, 3) if tot_inf_time is not None else "",
+            "avg_batch_infer_ms": round(overall_batch_ms, 3) if overall_batch_ms is not None else "",
             "infer_fps": round(overall_inf_fps, 2) if overall_inf_fps is not None else "",
             "run_time_sec": round(tot_run_time, 3) if tot_run_time is not None else "",
             "stream_fps": round(overall_str_fps, 2) if overall_str_fps is not None else "",
@@ -1250,6 +1166,7 @@ def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Pa
         writer.writerow({
             "video": "OVERALL_NO_WEIGHT",
             "model": model_name_str,
+            "avg_batch_infer_ms": round(no_weight_batch_ms, 3) if no_weight_batch_ms is not None else "",
             "infer_fps": round(no_weight_inf_fps, 2) if no_weight_inf_fps is not None else "",
             "stream_fps": round(no_weight_str_fps, 2) if no_weight_str_fps is not None else "",
             "stage1_precision": no_weight_s1_prec,
@@ -1264,20 +1181,22 @@ def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Pa
 
     print(f"Saved multi-video summary CSV -> {output_csv}\n")
 
+
 if __name__ == "__main__":
     args = parse_args()
     model_name: Path = args.model
+    rgb_crop: bool = args.rgb_crop
     items = discover_video_items(all_video=args.all_video, no_seg=args.no_seg)
 
+    hq_modes = (args.hq_crop,) if args.single_run else (True, False)
     completed_runs: list[tuple[bool, str, list[dict], Path]] = []
 
-    # Run two evaluation passes: full-resolution crops (True) vs. downscaled crops (False)
-    for high_quality_crop in (True, False):
+    for high_quality_crop in hq_modes:
         run_tag = "hq1" if high_quality_crop else "hq0"
         mode_desc = "Full Video (--no-seg)" if args.no_seg else "Segments Only"
         print("\n" + "*" * 80)
         print(
-            f"RUN: high_quality_crop={high_quality_crop} ({run_tag}) | "
+            f"RUN: high_quality_crop={high_quality_crop} ({run_tag}) | rgb_crop={rgb_crop} | "
             f"Mode: {mode_desc} | Videos: {len(items)} | Model: {model_name}"
         )
         print("*" * 80)
@@ -1289,7 +1208,6 @@ if __name__ == "__main__":
             gt_path: Path = item["gt_path"]
             segments: list[dict] | None = item["segments"]
 
-            # 1. Extract frames and crops (segmented vs. full video)
             if segments is not None:
                 if not SKIP_EXTRACT:
                     timing_stats, evaluated_raw_frames = run_segmented_video_extraction(
@@ -1297,7 +1215,7 @@ if __name__ == "__main__":
                         segments,
                         model_name=model_name,
                         high_quality_crop=high_quality_crop,
-                        rgb_crop=0
+                        rgb_crop=rgb_crop,
                     )
                 else:
                     timing_stats = {}
@@ -1305,19 +1223,24 @@ if __name__ == "__main__":
                         video_path, segments
                     )
             else:
-                evaluated_raw_frames = None  # Evaluate across the complete video
+                evaluated_raw_frames = None
                 if not SKIP_EXTRACT:
                     timing_stats = run_video_extraction(
                         video_path,
                         model_name=model_name,
                         high_quality_crop=high_quality_crop,
+                        rgb_crop=rgb_crop,
                     )
                 else:
                     timing_stats = {}
 
-            # 2. Evaluate Stage 1 (frame-level motion detection) and Stage 2 (crop classification)
             s1_stats = run_stage1(video_path, gt_path, evaluated_raw_frames=evaluated_raw_frames)
-            s2_stats = run_stage2(video_path, gt_path, model_name=model_name)
+            s2_stats = run_stage2(
+                video_path,
+                gt_path,
+                model_name=model_name,
+                high_quality_crop=high_quality_crop,
+            )
 
             all_results.append({
                 "video": video_path.stem,
@@ -1329,10 +1252,10 @@ if __name__ == "__main__":
         summary_csv_path = BASE_OUTPUT_DIR / f"All_Videos_Evaluation_Summary_{run_tag}.csv"
         completed_runs.append((high_quality_crop, run_tag, all_results, summary_csv_path))
 
-    # 3. Print both summary tables together at the end, clearly labeled by crop quality
-    print("\n" + "#" * 166)
-    print("FINAL SIDE-BY-SIDE SUMMARY TABLES (FULL CROP vs. DOWNSCALED CROP)")
-    print("#" * 166)
+    if len(completed_runs) > 1:
+        print("\n" + "#" * 160)
+        print("FINAL SIDE-BY-SIDE SUMMARY TABLES (FULL CROP vs. DOWNSCALED CROP)")
+        print("#" * 160)
 
     for high_quality_crop, run_tag, all_results, summary_csv_path in completed_runs:
         mode_label = (

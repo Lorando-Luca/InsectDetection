@@ -26,16 +26,22 @@ from crop_classificator import classify_crop_buffer, load_classifier, save_image
 # ==========================================
 VIDEO_PATH = r"InputVideo\cam_1_N\cam_1_N.avi"
 CAMERA_INDEX = 0
-SIMULATE_VIDEO = True          # True (1) = simulate camera from VIDEO_PATH; False (0) = live webcam
-VIDEO_START_SEC = 175.0        # Optional start offset in seconds when simulating (e.g., 120.0 = minute 2)
+SIMULATE_VIDEO = True          # True = simulate camera from VIDEO_PATH; False = live webcam
+VIDEO_START_SEC = 175.0        # Optional start offset in seconds when simulating
 VIDEO_START_FRAME: int | None = None  # Optional exact start raw frame index (overrides VIDEO_START_SEC)
 MAX_FRAMES: int | None = None  # Stop after processing this many frames (None = process full stream)
 
-CAMERA_FPS = 20.0              # Exact target FPS pushed into frame_buffer (for both video & live camera)
+CAMERA_FPS = 20.0              # Exact target FPS pushed into frame_buffer
 BATCH_SIZE = 3                 # Number of frames accumulated before running processing
 MAX_BUFFER_SIZE = 30           # Max frames held in RAM buffer before dropping oldest
 FRAME_SHAPE = (1080, 1920)     # Default input frame resolution (height, width)
+
 HIGH_CONF_THRESHOLD = 0.80     # Minimum positive probability to also save into High_Conf_Positive_Output
+SAVE_RAW = False               # Save raw captured frames in camera thread before buffering
+SAVE_HIGH_CONF = True          # Save high-confidence positive crops to High_Conf_Positive_Output
+SAVE_ANNOTATED = False         # Save current frame with detected crop boxes drawn to ProcessedFrame_Output
+USE_HIGH_QUALITY_CROP = bool(HIGH_QUALITY_CROP)  # Extract crops from full-resolution source frame
+USE_RGB_CROP = bool(RGB_CROP)                    # Extract RGB color crops instead of grayscale
 
 
 # ==========================================
@@ -62,22 +68,17 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Real-time / simulated camera batch pipeline.")
     parser.add_argument(
         "--simulate",
-        type=int,
-        choices=[0, 1],
-        default=1,
-        help="1 = simulate camera using video file (default), 0 = use live camera",
-    )
-    parser.add_argument(
-        "--video",
-        type=str,
-        default=VIDEO_PATH,
-        help=f"Path to input video file when --simulate 1 (default: {VIDEO_PATH})",
+        type=str_to_bool,
+        nargs="?",
+        const=True,
+        default=SIMULATE_VIDEO,
+        help=f"Simulate camera using video file (true) or live camera (false) (default: {SIMULATE_VIDEO})",
     )
     parser.add_argument(
         "--start-sec",
         type=float,
         default=VIDEO_START_SEC,
-        help=f"Start offset in seconds when simulating video (e.g., 120 for minute 2) (default: {VIDEO_START_SEC})",
+        help=f"Start offset in seconds when simulating video (default: {VIDEO_START_SEC})",
     )
     parser.add_argument(
         "--start-frame",
@@ -92,75 +93,17 @@ def parse_args() -> argparse.Namespace:
         help=f"Stop after processing this many frames (default: {MAX_FRAMES}, None = full stream)",
     )
     parser.add_argument(
-        "--model",
-        type=str,
-        default=str(CLS_MODEL_NAME),
-        help=(
-            "Relative run path under DatesetPreparator/runs (e.g. "
-            "'mobilenetv2/mobilenetv2_a0.1_128x128x1_inat_eco_insect_cls_binary' or "
-            "'classify/yolo11n_cls_combined_cls_binary') or full path to best.pt."
-        ),
-    )
-    parser.add_argument(
-        "--high-conf",
-        type=float,
-        default=HIGH_CONF_THRESHOLD,
-        help=f"Positive probability threshold for High_Conf_Positive_Output folder (default: {HIGH_CONF_THRESHOLD})",
-    )
-    parser.add_argument(
-        "--save-high-conf",
-        type=str_to_bool,
-        nargs="?",
-        const=True,
-        default=True,
-        help="Save high-confidence positive crops to High_Conf_Positive_Output: true/false (default: True)",
-    )
-    parser.add_argument(
-        "--fps",
-        type=float,
-        default=CAMERA_FPS,
-        help=f"Target capture FPS into buffer (default: {CAMERA_FPS})",
-    )
-    parser.add_argument(
-        "--height",
-        type=int,
-        default=FRAME_SHAPE[0],
-        help=f"Input frame height in pixels (default: {FRAME_SHAPE[0]})",
-    )
-    parser.add_argument(
-        "--width",
-        type=int,
-        default=FRAME_SHAPE[1],
-        help=f"Input frame width in pixels (default: {FRAME_SHAPE[1]})",
-    )
-    parser.add_argument(
         "--save-raw",
         type=str_to_bool,
         nargs="?",
         const=True,
-        default=True,
-        help="Save raw captured frames in camera thread before buffering: true/false (default: True)",
-    )
-    parser.add_argument(
-        "--high-quality-crop",
-        type=str_to_bool,
-        nargs="?",
-        const=True,
-        default=bool(HIGH_QUALITY_CROP),
-        help=f"Extract crops from full-resolution source frame: true/false (default: {HIGH_QUALITY_CROP})",
-    )
-    parser.add_argument(
-        "--rgb-crop",
-        type=str_to_bool,
-        nargs="?",
-        const=True,
-        default=bool(RGB_CROP),
-        help=f"Extract RGB color crops instead of grayscale: true/false (default: {RGB_CROP})",
+        default=SAVE_RAW,
+        help=f"Save raw captured frames before buffering: true/false (default: {SAVE_RAW})",
     )
     return parser.parse_args()
 
 
-def resolve_model_paths(model_arg: str) -> tuple[Path, Path]:
+def resolve_model_paths(model_arg: str | Path) -> tuple[Path, Path]:
     """Resolves `(model_rel_subpath, weights_pt_path)` from either a relative run path or a direct `.pt` path."""
     candidate = Path(model_arg)
     if candidate.is_file() and candidate.suffix.lower() == ".pt":
@@ -361,12 +304,13 @@ def run_camera_pipeline(
     model_subpath: Path = CLS_MODEL_NAME,
     weights_path: Path = CLS_WEIGHTS_PATH,
     high_conf_threshold: float = HIGH_CONF_THRESHOLD,
-    save_high_conf: bool = True,
+    save_high_conf: bool = SAVE_HIGH_CONF,
     target_fps: float = CAMERA_FPS,
     frame_shape: tuple[int, int] = FRAME_SHAPE,
-    save_raw: bool = True,
-    high_quality_crop: bool = bool(HIGH_QUALITY_CROP),
-    rgb_crop: bool = bool(RGB_CROP),
+    save_raw: bool = SAVE_RAW,
+    save_annotated: bool = SAVE_ANNOTATED,
+    high_quality_crop: bool = USE_HIGH_QUALITY_CROP,
+    rgb_crop: bool = USE_RGB_CROP,
 ) -> None:
     source: int | str = video_path if simulate_video else CAMERA_INDEX
     video_name = Path(video_path).stem if simulate_video else f"camera_{CAMERA_INDEX}"
@@ -389,7 +333,8 @@ def run_camera_pipeline(
     setup_folder(output_dir)
     if save_raw:
         setup_folder(raw_frames_out_dir)
-    setup_folder(processed_frames_out_dir)
+    if save_annotated:
+        setup_folder(processed_frames_out_dir)
     setup_folder(crops_out_dir)
     setup_folder(final_cls_dir)
     if save_high_conf:
@@ -470,7 +415,7 @@ def run_camera_pipeline(
             base_name = f"{video_name}_frame_{curr_id:06d}"
 
             t_proc = time.perf_counter()
-            result_frame, crops, crop_boxes = process_frame(
+            crops, crop_boxes = process_frame(
                 frame_prev, frame_curr, frame_next,
                 blur_size=DEFAULT_BLUR_SIZE,
                 downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
@@ -484,28 +429,34 @@ def run_camera_pipeline(
             )
             total_proc_time += time.perf_counter() - t_proc
 
-            if result_frame is None:
+            if not crops:
                 print(
                     f"[NO MOVEMENT] Batch #{batch_num:03d} | "
                     f"Frames {prev_id}, {curr_id}, {next_id}: "
-                    "process_frame returned None (no detectable movement).",
+                    "no detectable movement or crops found.",
                     flush=True,
                 )
                 continue
 
-            if len(crops) == 0:
-                print(
-                    f"[NO CROPS] Batch #{batch_num:03d} | "
-                    f"Frames {prev_id}, {curr_id}, {next_id}: "
-                    "a result frame was returned, but no crops were detected.",
-                    flush=True,
-                )
-                continue
+            if save_annotated:
+                vis_frame = frame_curr.copy()
+                if not high_quality_crop:
+                    scale = 1.0 / DEFAULT_DOWNSCALE_RATIO
+                    boxes_to_draw = [
+                        (int(round(x1 * scale)), int(round(y1 * scale)), int(round(x2 * scale)), int(round(y2 * scale)))
+                        for (x1, y1, x2, y2) in crop_boxes
+                    ]
+                else:
+                    boxes_to_draw = crop_boxes
 
-            cv2.imwrite(
-                str(processed_frames_out_dir / f"frame_{prev_id:06d}_{curr_id:06d}_{next_id:06d}.png"),
-                result_frame,
-            )
+                for (x1, y1, x2, y2) in boxes_to_draw:
+                    cv2.rectangle(vis_frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+
+                cv2.imwrite(
+                    str(processed_frames_out_dir / f"frame_{prev_id:06d}_{curr_id:06d}_{next_id:06d}.png"),
+                    vis_frame,
+                )
+
             crop_metadata_rows = []
             for c_idx, (crop, bbox) in enumerate(zip(crops, crop_boxes)):
                 crop_filename = f"{base_name}_crop_{c_idx}.png"
@@ -618,24 +569,27 @@ def run_camera_pipeline(
             f"[CLASSIFICATION LOG] Saved to: '{pipeline_log_path}'"
         )
 
+        return {
+            "processed_frames": processed_frames,
+            "infer_time_sec": total_infer_time,
+            "infer_fps": infer_fps if total_infer_time > 0 else None,
+            "frame_proc_time_sec": total_proc_time,
+            "cls_time_sec": total_cls_time,
+            "run_time_sec": total_wall_time,
+            "stream_fps": actual_stream_fps if total_wall_time > 0 else None,
+        }
+
 
 if __name__ == "__main__":
     args = parse_args()
     print("\n[INFO] Starting camera pipeline...")
-    model_subpath, weights_path = resolve_model_paths(args.model)
+    model_subpath, weights_path = resolve_model_paths(CLS_MODEL_NAME)
     run_camera_pipeline(
-        simulate_video=bool(args.simulate),
-        video_path=args.video,
+        simulate_video=args.simulate,
         start_sec=args.start_sec,
         start_frame=args.start_frame,
         max_frames=args.max_frames,
         model_subpath=model_subpath,
         weights_path=weights_path,
-        high_conf_threshold=args.high_conf,
-        save_high_conf=args.save_high_conf,
-        target_fps=args.fps,
-        frame_shape=(args.height, args.width),
         save_raw=args.save_raw,
-        high_quality_crop=args.high_quality_crop,
-        rgb_crop=args.rgb_crop,
     )
