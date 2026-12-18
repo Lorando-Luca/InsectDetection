@@ -67,17 +67,30 @@ PROJECT SETUP & INSTALLATION GUIDE (WINDOWS)
 
 | High Quality Crop | RGB Crop | Low Mode (ms) | Normal Mode (ms) | High Mode (ms) | Avg (ms) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| False | False | 100.94 | 97.76 | 100.16 | **99.62** |
-| False | True | 101.90 | 98.86 | 100.21 | **100.32** |
-| True | False | 101.83 | 99.32 | 101.62 | **100.92** |
-| True | True | 105.91 | 98.48 | 100.84 | **101.75** |
+| True | True | 5.13 | 4.48 | 4.89 | **4.83** |
+| True | False | 5.85 | 4.42 | 5.11 | **5.13** |
+| False | True | 5.71 | 5.82 | 5.82 | **5.79** |
+| False | False | 4.91 | 4.78 | 5.05 | **4.91** |
 
 
-## 3. RGB vs. Grayscale Direct Comparison (Overall)
+| Metric | Full-Resolution RGB | Downscaled RGB | Full-Resolution Grayscale | Downscaled Grayscale |
+|---|---:|---:|---:|---:|
+| Total Frames Processed | 13,224 | 13,224 | 13,224 | 13,224 |
+| Average Processing Time (ms) | 15.85 | 17.16 | 16.11 | 16.49 |
+| Average Inference Time (ms) | 10.62 | 9.87 | 11.09 | 13.14 |
+| Total Processing Time (s) | 116.708 | 119.152 | 119.909 | 130.635 |
+| Average Total Time (ms) | 26.48 | 27.03 | 27.20 | 29.64 |
+| GT Insect Crops  | 3,304 | 3,304 | 3,304 | 3,304 |
+| Generated Positive (Gen +) | 3,086 | 3,087 | 3,086 | 3,087 |
+| Generated Negative (Gen -) | 1,818 | 1,817 | 1,818 | 1,817 |
+| Crops Precision (Gen + / GT Crops) | 93.40% | 93.43% | 93.40% | 93.43% |
+| Precision | 91.97% | 92.12% | 85.81% | 87.65% |
+| Recall | 93.49% | 93.59% | 42.51% | 27.60% |
+| F1-Score | 92.72% | 92.85% | 56.86% | 41.98% |
+| Accuracy | 90.76% | 90.93% | 59.40% | 51.98% |
+| AUROC | 94.93% | 95.02% | 77.20% | 73.74% |
 
-| Model | HQ Crop | Inf Time | Inf FPS | Strm FPS | Det Rec | Prec | Rec | F1 | Acc | AUROC |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **RGB** (`yolo11n_cls_combined_cls_binary_rgb`) | Yes (`HQ1`) | 139.56s | 95.9 | 20.0 | 94.55% | 91.99% | 93.19% | 92.59% | 90.89% | 95.66% |
-| **RGB** (`yolo11n_cls_combined_cls_binary_rgb`) | No (`HQ0`) | 140.51s | 95.2 | 20.0 | 94.55% | 92.23% | 93.32% | 92.77% | 91.13% | 95.70% |
-| **Gray** (`yolo11n_cls_combined_cls_binary`) | Yes (`HQ1`) | 129.48s | 103.4 | 20.0 | 94.55% | 86.23% | 42.63% | 57.06% | 60.85% | 78.32% |
-| **Gray** (`yolo11n_cls_combined_cls_binary`) | No (`HQ0`) | 128.02s | 104.5 | 20.0 | 94.55% | 89.21% | 27.48% | 42.02% | 53.73% | 75.08% |
+- **Total Frames (13,224):** Number of video frames processed.
+- **GT Insect Crops (3,304):** Number of ground-truth insect crops used as reference during evaluation.
+- **Generated Positive (Gen +):** Number of generated crops with an insect.
+- **Generated Negative (Gen -):** Number of generated crops that don't contain an insect.

@@ -4,3 +4,4 @@
 /__pycache__
 /DatesetPreparator/Processed_dataset
 /DatesetPreparator/runs
+PipelineTest/PipelineTestRes/benchmark_results.csv

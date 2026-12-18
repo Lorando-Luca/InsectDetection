@@ -9,7 +9,7 @@ import cv2
 from pipeline_core import DEFAULT_DOWNSCALE_RATIO
 from video_extractor import (
     BASE_OUTPUT_DIR,
-    USE_HIGH_QUALITY_CROP,
+    HIGH_QUALITY_CROP,
     resolve_model_paths,
     run_camera_pipeline,
     should_keep_frame,
@@ -23,15 +23,15 @@ from video_extractor import (
 INPUT_DIR = Path(__file__).resolve().parent / "InputVideo"
 
 DEFAULT_CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary_rgb"
+DEFAULT_GRAY_CLS_MODEL_NAME = Path("classify") / "yolo11n_cls_combined_cls_binary"
 
 TARGET_FPS = 20.0
 START_SEC = 0.0
 SKIP_EXTRACT = False
-SINGLE_RUN = False  # True = run a single pass using SINGLE_RUN_HQ_CROP; False = compare True vs False
-SINGLE_RUN_HQ_CROP = USE_HIGH_QUALITY_CROP
+SINGLE_RUN_HQ_CROP = HIGH_QUALITY_CROP
 
 POSITIVE_THRESHOLD: float | None = None
-MIN_GT_OVERLAP = 0.25
+MIN_GT_OVERLAP = 0.50
 GT_BOX_SIZE = 64
 SEGMENT_EXTRA_PAD_FRAMES = 3
 BATCH_SIZE = 3
@@ -55,7 +55,7 @@ def str_to_bool(value: str) -> bool:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate video extraction, Stage 1 frame detection, and Stage 2 crop classification."
+            "Evaluate Stage 1 crop generation against ground truth and Stage 2 crop classification."
         )
     )
     parser.add_argument(
@@ -67,24 +67,12 @@ def parse_args() -> argparse.Namespace:
         help="Run on the full video without segment filtering (default: segments only).",
     )
     parser.add_argument(
-        "--single-run",
-        type=str_to_bool,
-        nargs="?",
-        const=True,
-        default=SINGLE_RUN,
-        help=f"Run a single pass instead of comparing HQ_CROP True vs False (default: {SINGLE_RUN}).",
-    )
-    parser.add_argument(
         "--hq-crop",
         type=str_to_bool,
         nargs="?",
         const=True,
         default=SINGLE_RUN_HQ_CROP,
-        help=f"High-quality crop mode used when --single-run is enabled (default: {SINGLE_RUN_HQ_CROP}).",
-    )
-    parser.add_argument(
-        "--model", type=Path, default=DEFAULT_CLS_MODEL_NAME,
-        help=f"Classifier model path relative to the models directory (default: {DEFAULT_CLS_MODEL_NAME}).",
+        help=f"Use high-quality full-resolution crops (default: {SINGLE_RUN_HQ_CROP}).",
     )
     parser.add_argument(
         "--rgb-crop",
@@ -210,7 +198,7 @@ def run_video_extraction(
     )
     print("=" * 72)
 
-    model_subpath, weights_path = resolve_model_paths(model_name)
+    _, weights_path = resolve_model_paths(model_name)
 
     t_start = time.perf_counter()
     stats = run_camera_pipeline(
@@ -219,7 +207,6 @@ def run_video_extraction(
         start_sec=START_SEC,
         start_frame=start_frame,
         max_frames=max_frames,
-        model_subpath=model_subpath,
         weights_path=weights_path,
         save_high_conf=False,
         target_fps=TARGET_FPS,
@@ -237,7 +224,10 @@ def run_video_extraction(
     log_path = output_dir / "Classification_Log.txt"
     processed_frames = 0
     if log_path.exists():
-        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.startswith("[Batch #")]
+        lines = [
+            ln for ln in log_path.read_text(encoding="utf-8").splitlines()
+            if ln.startswith("[Batch #") and "classified]" not in ln
+        ]
         processed_frames = len(lines) * BATCH_SIZE
 
     return {
@@ -251,16 +241,14 @@ def run_video_extraction(
     }
 
 
-def compute_segment_sampled_max_frames(
+def compute_segment_max_frames(
     duration_frames: int,
     source_fps: float,
     target_fps: float,
     extra_pad_frames: int = SEGMENT_EXTRA_PAD_FRAMES,
 ) -> int:
-    """Convert a raw-frame segment duration into sampled-frame count with extra padding, aligned to BATCH_SIZE (3)."""
-    effective_fps = source_fps if (target_fps <= 0 or target_fps > source_fps) else target_fps
-    sampled_duration = int(round(duration_frames * (effective_fps / source_fps))) + extra_pad_frames
-    return max(BATCH_SIZE, ((sampled_duration + (BATCH_SIZE - 1)) // BATCH_SIZE) * BATCH_SIZE)
+    """Return a raw source-frame span, matching video_extractor's max_frames semantics."""
+    return max(1, duration_frames + max(0, extra_pad_frames))
 
 
 def build_evaluated_raw_frames_from_segments(
@@ -278,7 +266,7 @@ def build_evaluated_raw_frames_from_segments(
 
     for seg in segments:
         start_frame = max(0, seg["start_frame"])
-        aligned_max_frames = compute_segment_sampled_max_frames(
+        aligned_max_frames = compute_segment_max_frames(
             seg["duration_frames"], source_fps, TARGET_FPS
         )
         last_bucket = (
@@ -336,7 +324,7 @@ def run_segmented_video_extraction(
     for seg_idx, seg in enumerate(segments, start=1):
         start_frame = seg["start_frame"]
         duration_frames = seg["duration_frames"]
-        aligned_max_frames = compute_segment_sampled_max_frames(
+        aligned_max_frames = compute_segment_max_frames(
             duration_frames, source_fps, TARGET_FPS
         )
 
@@ -555,68 +543,69 @@ def run_stage1(
     video_path: Path,
     gt_path: Path,
     evaluated_raw_frames: set[int] | None = None,
+    high_quality_crop: bool = True,
 ) -> dict:
     video_name = video_path.stem
     print("\n" + "=" * 72)
-    print(f"STAGE 1 [{video_name}] - FRAME-LEVEL DETECTION EVALUATION")
+    print(f"STAGE 1 [{video_name}] - CROP GENERATION EVALUATION")
     print("=" * 72)
 
-    output_dir = BASE_OUTPUT_DIR / video_name
-    metadata_path = output_dir / "Crops_Metadata.csv"
-
-    sampled_raw_frames, start_raw_frame = build_sampled_raw_frame_ids(video_path)
-    detected_frame_ids = get_detected_frame_ids_from_metadata(metadata_path)
-    processed_raw_frames = detected_frame_ids & sampled_raw_frames
-
-    insect_entries = load_insect_gt(gt_path)
-    insect_frames = set(insect_entries.keys())
+    metadata_path = BASE_OUTPUT_DIR / video_name / "Crops_Metadata.csv"
+    metadata_by_frame, _ = load_crop_metadata(metadata_path)
+    frame_width, frame_height = get_video_dimensions(video_path)
+    gt_by_frame, _ = load_ground_truth(
+        gt_path, frame_width=frame_width, frame_height=frame_height
+    )
+    scale = 1.0 if high_quality_crop else 1.0 / DEFAULT_DOWNSCALE_RATIO
 
     if evaluated_raw_frames is not None:
-        eval_start = min(evaluated_raw_frames) if evaluated_raw_frames else 0
-        eval_end_raw_frame = max(evaluated_raw_frames) if evaluated_raw_frames else -1
-        eval_processed_frames = processed_raw_frames & evaluated_raw_frames
-        missing_raw_frames = [
-            frame_id
-            for frame_id in sorted(insect_frames)
+        metadata_by_frame = {
+            frame_id: rows for frame_id, rows in metadata_by_frame.items()
             if frame_id in evaluated_raw_frames
-            and frame_id in sampled_raw_frames
-            and frame_id not in processed_raw_frames
-        ]
-    else:
-        eval_start = start_raw_frame
-        eval_end_raw_frame = max(sampled_raw_frames) if sampled_raw_frames else start_raw_frame - 1
-        eval_processed_frames = {
-            rf for rf in processed_raw_frames if rf >= start_raw_frame
         }
-        missing_raw_frames = [
-            frame_id
-            for frame_id in sorted(insect_frames)
-            if frame_id >= start_raw_frame
-            and frame_id in sampled_raw_frames
-            and frame_id not in processed_raw_frames
-        ]
 
-    correctly_detected_tp = sum(1 for rf in eval_processed_frames if rf in insect_frames)
-    without_insect_fp = sum(1 for rf in eval_processed_frames if rf not in insect_frames)
+    generated_crops_with_gt_overlap = 0
+    generated_crops_without_gt_overlap = 0
+    frames_with_insect_crops = 0
+    gt_insect_frames_evaluated = 0
+    gt_insect_instances = 0
 
-    s1_recall = safe_ratio(correctly_detected_tp, correctly_detected_tp + len(missing_raw_frames))
-    s1_precision = safe_ratio(correctly_detected_tp, correctly_detected_tp + without_insect_fp)
+    for frame_id, crop_rows in metadata_by_frame.items():
+        gt = gt_by_frame.get(frame_id, {"has_insect": False, "instances": []})
+        frame_found_insect = False
+        if gt["has_insect"]:
+            gt_insect_frames_evaluated += 1
+            gt_insect_instances += len(gt["instances"])
 
+        for row in crop_rows:
+            matched, _, _ = crop_matches_gt_instances(
+                row, gt["instances"], scale_x=scale, scale_y=scale
+            )
+            if matched:
+                generated_crops_with_gt_overlap += 1
+                frame_found_insect = True
+            else:
+                generated_crops_without_gt_overlap += 1
+
+        if frame_found_insect:
+            frames_with_insect_crops += 1
+
+    detection_recall = safe_ratio(frames_with_insect_crops, gt_insect_frames_evaluated)
     print(
-        f"GT/source frame alignment: absolute video frame IDs | Start frame: {eval_start} | "
-        f"Last evaluated frame: {eval_end_raw_frame}\n"
-        f"Missed insect frames (FN): {len(missing_raw_frames)} | "
-        f"Frames without insect (FP): {without_insect_fp} | "
-        f"Correctly detected frames (TP): {correctly_detected_tp} | "
-        f"Recall: {percent(s1_recall)} | Precision: {percent(s1_precision)}"
+        f"GT box coverage threshold: {MIN_GT_OVERLAP:.0%} | "
+        f"Generated crops with GT overlap: {generated_crops_with_gt_overlap} | "
+        f"Generated crops without GT overlap: {generated_crops_without_gt_overlap} | "
+        f"GT insect frames with >=1 matched crop: {frames_with_insect_crops}/"
+        f"{gt_insect_frames_evaluated} ({percent(detection_recall)})"
     )
 
     return {
-        "stage1_tp": correctly_detected_tp,
-        "stage1_fp": without_insect_fp,
-        "stage1_fn": len(missing_raw_frames),
-        "stage1_recall": s1_recall,
-        "stage1_precision": s1_precision,
+        "generated_crops_with_gt_overlap": generated_crops_with_gt_overlap,
+        "generated_crops_without_gt_overlap": generated_crops_without_gt_overlap,
+        "gt_insect_instances": gt_insect_instances,
+        "gt_insect_frames_evaluated": gt_insect_frames_evaluated,
+        "gt_insect_frames_with_matched_crop": frames_with_insect_crops,
+        "det_recall": detection_recall,
     }
 
 
@@ -971,8 +960,8 @@ def run_stage2(
 
     return {
         "eval_frames": len(metadata_by_frame),
-        "gt_insect_frames_proc": insect_frames,
-        "gt_insect_frames_matched": insect_frames_with_crop,
+        "gt_insect_frames_evaluated": insect_frames,
+        "gt_insect_frames_with_matched_crop": insect_frames_with_crop,
         "det_recall": detection_recall,
         "crop_tp": crop_tp,
         "crop_fp": crop_fp,
@@ -1000,199 +989,143 @@ def macro_avg(values: list[float | None]) -> float | None:
 
 def print_and_save_summary(results: list[dict], output_csv: Path, model_name: Path) -> None:
     model_name_str = str(model_name)
-    width = 160
-    print("\n" + "=" * width)
-    print("PER-VIDEO & FINAL AGGREGATED EVALUATION SUMMARY")
-    print("=" * width)
+    stage_times: list[dict] = []
+    for result in results:
+        frame_ms = result.get("frame_proc_time_sec")
+        cls_ms = result.get("cls_time_sec")
+        frame_ms = frame_ms * 1000.0 if frame_ms is not None else None
+        cls_ms = cls_ms * 1000.0 if cls_ms is not None else None
+        both_ms = frame_ms + cls_ms if frame_ms is not None and cls_ms is not None else None
+        batches = (result.get("processed_frames") or 0) / BATCH_SIZE
+        run_sec = result.get("run_time_sec")
+        result.update({
+            "frame_proc_time_ms": frame_ms, "cls_time_ms": cls_ms,
+            "total_stage_time_ms": both_ms,
+            "avg_frame_proc_ms_per_batch": frame_ms / batches if frame_ms is not None and batches else None,
+            "avg_cls_ms_per_batch": cls_ms / batches if cls_ms is not None and batches else None,
+            "avg_total_ms_per_batch": both_ms / batches if both_ms is not None and batches else None,
+            "run_time_ms": run_sec * 1000.0 if run_sec is not None else None,
+        })
+        stage_times.append({"proc": frame_ms, "cls": cls_ms, "both": both_ms, "run": result["run_time_ms"]})
 
-    header = (
-        f"{'Video':<19} | {'Frames':>6} | {'Inf Time':>8} | {'Batch Inf':>9} | {'Inf FPS':>7} | "
-        f"{'Run Time':>8} | {'Strm FPS':>8} | {'St1 Prec':>8} | "
-        f"{'St1 Rec':>7} | {'Det Rec':>7} | "
+    print("\n" + "=" * 202)
+    print("PER-VIDEO EVALUATION SUMMARY (TIMES IN MILLISECONDS)")
+    print(
+        f"{'Video':<19} | {'Frames':>6} | {'Avg ms':>12} | {'Avg ms':>12} | {'Total ms':>10} | {'Avg ms':>10} | "
+        f"{'GT inst.':>8} | {'Crops +GT':>9} | {'Crops -GT':>9} | {'GT frames matched / evaluated':>30} | "
         f"{'Prec':>7} | {'Rec':>7} | {'F1':>7} | {'Acc':>7} | {'AUROC':>7}"
     )
-    print(header)
-    print("-" * width)
-
-    batch_inf_times_ms: list[float] = []
-
-    for r in results:
-        frames = r.get("processed_frames")
-        inf_time = r.get("infer_time_sec")
-        frames_str = str(frames) if frames is not None else "n/a"
-
-        if frames and inf_time is not None:
-            num_batches = frames / BATCH_SIZE
-            avg_batch_ms = (inf_time / num_batches) * 1000.0
-            batch_inf_times_ms.append(avg_batch_ms)
-        else:
-            avg_batch_ms = None
-
-        r["avg_batch_infer_ms"] = round(avg_batch_ms, 3) if avg_batch_ms is not None else ""
-
+    print("-" * 202)
+    for result in results:
+        frames = result.get("processed_frames")
         print(
-            f"{r['video']:<19} | {frames_str:>6} | {fmt_sec(inf_time):>8} | "
-            f"{fmt_ms(avg_batch_ms):>9} | {fmt_fps(r.get('infer_fps')):>7} | "
-            f"{fmt_sec(r.get('run_time_sec')):>8} | {fmt_fps(r.get('stream_fps')):>8} | "
-            f"{percent(r['stage1_precision']):>8} | {percent(r['stage1_recall']):>7} | "
-            f"{percent(r['det_recall']):>7} | {percent(r['crop_precision']):>7} | "
-            f"{percent(r['crop_recall']):>7} | {percent(r['crop_f1']):>7} | "
-            f"{percent(r['crop_accuracy']):>7} | {percent(r['crop_auroc']):>7}"
+            f"{result['video']:<19} | {str(frames) if frames is not None else 'n/a':>6} | "
+            f"{fmt_ms(result['avg_frame_proc_ms_per_batch']):>12} | "
+            f"{fmt_ms(result['avg_cls_ms_per_batch']):>12} | {fmt_ms(result['total_stage_time_ms']):>10} | "
+            f"{fmt_ms(result['avg_total_ms_per_batch']):>10} | "
+            f"{result.get('gt_insect_instances', 0):>8} | "
+            f"{result.get('generated_crops_with_gt_overlap', 0):>9} | "
+            f"{result.get('generated_crops_without_gt_overlap', 0):>9} | "
+            f"{result.get('gt_insect_frames_with_matched_crop', 0)}/{result.get('gt_insect_frames_evaluated', 0)} "
+            f"({percent(result.get('det_recall'))}) | {percent(result['crop_precision']):>7} | "
+            f"{percent(result['crop_recall']):>7} | {percent(result['crop_f1']):>7} | "
+            f"{percent(result['crop_accuracy']):>7} | {percent(result['crop_auroc']):>7}"
         )
 
-    valid_frames = [r["processed_frames"] for r in results if r.get("processed_frames") is not None]
-    tot_frames = sum(valid_frames) if valid_frames else None
+    def summed(key: str) -> float | None:
+        values = [entry[key] for entry in stage_times if entry[key] is not None]
+        return sum(values) if values else None
 
-    valid_inf_times = [r["infer_time_sec"] for r in results if r.get("infer_time_sec") is not None]
-    tot_inf_time = sum(valid_inf_times) if valid_inf_times else None
-    overall_inf_fps = (tot_frames / tot_inf_time) if (tot_frames and tot_inf_time and tot_inf_time > 0) else None
-    overall_batch_ms = (
-        (tot_inf_time / (tot_frames / BATCH_SIZE)) * 1000.0
-        if (tot_frames and tot_inf_time is not None and tot_frames > 0)
-        else None
+    frames_total = sum(r.get("processed_frames") or 0 for r in results)
+    batches_total = frames_total / BATCH_SIZE
+    proc_total, cls_total, both_total, run_total = (summed(k) for k in ("proc", "cls", "both", "run"))
+    proc_avg = proc_total / batches_total if proc_total is not None and batches_total else None
+    cls_avg = cls_total / batches_total if cls_total is not None and batches_total else None
+    both_avg = both_total / batches_total if both_total is not None and batches_total else None
+
+    tp = sum(r["crop_tp"] for r in results)
+    fp = sum(r["crop_fp"] for r in results)
+    fn = sum(r["crop_fn"] for r in results)
+    tn = sum(r["crop_tn"] for r in results)
+    precision = safe_ratio(tp, tp + fp)
+    recall = safe_ratio(tp, tp + fn)
+    f1 = compute_f1(precision, recall)
+    accuracy = safe_ratio(tp + tn, tp + fp + fn + tn)
+    auroc = compute_auroc(
+        [v for r in results for v in r.get("_auroc_labels", [])],
+        [v for r in results for v in r.get("_auroc_scores", [])],
     )
+    gt_insect_instances = sum(r.get("gt_insect_instances", 0) for r in results)
+    generated_crops_with_gt_overlap = sum(r.get("generated_crops_with_gt_overlap", 0) for r in results)
+    generated_crops_without_gt_overlap = sum(r.get("generated_crops_without_gt_overlap", 0) for r in results)
+    gt_frames = sum(r.get("gt_insect_frames_evaluated", 0) for r in results)
+    matched_frames = sum(r.get("gt_insect_frames_with_matched_crop", 0) for r in results)
+    det_recall = safe_ratio(matched_frames, gt_frames)
 
-    valid_run_times = [r["run_time_sec"] for r in results if r.get("run_time_sec") is not None]
-    tot_run_time = sum(valid_run_times) if valid_run_times else None
-    overall_str_fps = (tot_frames / tot_run_time) if (tot_frames and tot_run_time and tot_run_time > 0) else None
-
-    no_weight_batch_ms = macro_avg(batch_inf_times_ms)
-    no_weight_inf_fps = macro_avg([r.get("infer_fps") for r in results])
-    no_weight_str_fps = macro_avg([r.get("stream_fps") for r in results])
-
-    tot_s1_tp = sum(r["stage1_tp"] for r in results)
-    tot_s1_fp = sum(r["stage1_fp"] for r in results)
-    tot_s1_fn = sum(r["stage1_fn"] for r in results)
-    weighted_s1_rec = safe_ratio(tot_s1_tp, tot_s1_tp + tot_s1_fn)
-    weighted_s1_prec = safe_ratio(tot_s1_tp, tot_s1_tp + tot_s1_fp)
-
-    tot_det_gt = sum(r["gt_insect_frames_proc"] for r in results)
-    tot_det_matched = sum(r["gt_insect_frames_matched"] for r in results)
-    weighted_det_rec = safe_ratio(tot_det_matched, tot_det_gt)
-
-    tot_tp = sum(r["crop_tp"] for r in results)
-    tot_fp = sum(r["crop_fp"] for r in results)
-    tot_fn = sum(r["crop_fn"] for r in results)
-    tot_tn = sum(r["crop_tn"] for r in results)
-
-    weighted_prec = safe_ratio(tot_tp, tot_tp + tot_fp)
-    weighted_rec = safe_ratio(tot_tp, tot_tp + tot_fn)
-    weighted_f1 = compute_f1(weighted_prec, weighted_rec)
-    weighted_acc = safe_ratio(tot_tp + tot_tn, tot_tp + tot_fp + tot_fn + tot_tn)
-
-    all_auroc_labels = [lbl for r in results for lbl in r.get("_auroc_labels", [])]
-    all_auroc_scores = [sc for r in results for sc in r.get("_auroc_scores", [])]
-    weighted_auroc = compute_auroc(all_auroc_labels, all_auroc_scores)
-
-    no_weight_s1_prec = macro_avg([r["stage1_precision"] for r in results])
-    no_weight_s1_rec = macro_avg([r["stage1_recall"] for r in results])
-    no_weight_det_rec = macro_avg([r["det_recall"] for r in results])
-    no_weight_prec = macro_avg([r["crop_precision"] for r in results])
-    no_weight_rec = macro_avg([r["crop_recall"] for r in results])
-    no_weight_f1 = macro_avg([r["crop_f1"] for r in results])
-    no_weight_acc = macro_avg([r["crop_accuracy"] for r in results])
-    no_weight_auroc = macro_avg([r["crop_auroc"] for r in results])
-
-    tot_frames_str = str(tot_frames) if tot_frames is not None else "n/a"
-    print("-" * width)
+    print("-" * 202)
     print(
-        f"{'OVERALL (WEIGHTED)':<19} | {tot_frames_str:>6} | {fmt_sec(tot_inf_time):>8} | "
-        f"{fmt_ms(overall_batch_ms):>9} | {fmt_fps(overall_inf_fps):>7} | "
-        f"{fmt_sec(tot_run_time):>8} | {fmt_fps(overall_str_fps):>8} | "
-        f"{percent(weighted_s1_prec):>8} | {percent(weighted_s1_rec):>7} | "
-        f"{percent(weighted_det_rec):>7} | {percent(weighted_prec):>7} | "
-        f"{percent(weighted_rec):>7} | {percent(weighted_f1):>7} | "
-        f"{percent(weighted_acc):>7} | {percent(weighted_auroc):>7}"
+        f"{'OVERALL TOTAL':<19} | {frames_total:>6} | {fmt_ms(proc_avg):>12} | {fmt_ms(cls_avg):>12} | "
+        f"{fmt_ms(both_total):>10} | {fmt_ms(both_avg):>10} | "
+        f"{gt_insect_instances:>8} | {generated_crops_with_gt_overlap:>9} | "
+        f"{generated_crops_without_gt_overlap:>9} | "
+        f"{matched_frames}/{gt_frames} ({percent(det_recall)}) | {percent(precision):>7} | "
+        f"{percent(recall):>7} | {percent(f1):>7} | {percent(accuracy):>7} | {percent(auroc):>7}"
+    )
+    print(f"Total pipeline wall time: {fmt_ms(run_total)}")
+    print(
+        "Average stage times are per 3-frame batch. Both is the sum of frame processing "
+        "and classification durations; the workers overlap, so Both may exceed wall time."
     )
     print(
-        f"{'OVERALL (NO WEIGHT)':<19} | {'-':>6} | {'-':>8} | "
-        f"{fmt_ms(no_weight_batch_ms):>9} | {fmt_fps(no_weight_inf_fps):>7} | "
-        f"{'-':>8} | {fmt_fps(no_weight_str_fps):>8} | "
-        f"{percent(no_weight_s1_prec):>8} | {percent(no_weight_s1_rec):>7} | "
-        f"{percent(no_weight_det_rec):>7} | {percent(no_weight_prec):>7} | "
-        f"{percent(no_weight_rec):>7} | {percent(no_weight_f1):>7} | "
-        f"{percent(no_weight_acc):>7} | {percent(no_weight_auroc):>7}"
+        "Crop count definitions: GT inst. counts annotated insects; Crops +GT/-GT count generated crops "
+        f"with/without >= {MIN_GT_OVERLAP:.0%} overlap with any GT box. "
+        "A GT frame is matched once if it has at least one overlapping generated crop."
     )
-    print("=" * width)
     print(f"Model Used: {model_name_str}")
-    print(
-        f"Stage 1 Overall Precision: {percent(weighted_s1_prec)} | "
-        f"Stage 2 Detection Recall: {tot_det_matched}/{tot_det_gt} ({percent(weighted_det_rec)}) | "
-        f"Overall Crop AUROC: {percent(weighted_auroc)}"
-    )
 
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = [
-        "video", "model", "processed_frames", "infer_time_sec", "avg_batch_infer_ms",
-        "infer_fps", "frame_proc_time_sec", "cls_time_sec", "run_time_sec", "stream_fps",
-        "stage1_precision", "stage1_recall",
-        "gt_insect_frames_proc", "gt_insect_frames_matched", "det_recall",
+    fields = [
+        "video", "model", "processed_frames", "frame_proc_time_ms", "cls_time_ms", "total_stage_time_ms",
+        "avg_frame_proc_ms_per_batch", "avg_cls_ms_per_batch", "avg_total_ms_per_batch", "run_time_ms",
+        "gt_insect_instances", "generated_crops_with_gt_overlap", "generated_crops_without_gt_overlap",
+        "gt_insect_frames_evaluated", "gt_insect_frames_with_matched_crop", "det_recall",
         "crop_tp", "crop_fp", "crop_fn", "crop_tn",
         "crop_precision", "crop_recall", "crop_f1", "crop_accuracy", "crop_auroc",
     ]
-
-    with output_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    with output_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
-        for r in results:
-            row_data = {k: r.get(k, "") for k in fieldnames}
-            row_data["model"] = model_name_str
-            writer.writerow(row_data)
-
+        for result in results:
+            row = {field: result.get(field, "") for field in fields}
+            row["model"] = model_name_str
+            writer.writerow(row)
         writer.writerow({
-            "video": "OVERALL_WEIGHTED",
-            "model": model_name_str,
-            "processed_frames": tot_frames if tot_frames is not None else "",
-            "infer_time_sec": round(tot_inf_time, 3) if tot_inf_time is not None else "",
-            "avg_batch_infer_ms": round(overall_batch_ms, 3) if overall_batch_ms is not None else "",
-            "infer_fps": round(overall_inf_fps, 2) if overall_inf_fps is not None else "",
-            "run_time_sec": round(tot_run_time, 3) if tot_run_time is not None else "",
-            "stream_fps": round(overall_str_fps, 2) if overall_str_fps is not None else "",
-            "stage1_precision": weighted_s1_prec,
-            "stage1_recall": weighted_s1_rec,
-            "gt_insect_frames_proc": tot_det_gt,
-            "gt_insect_frames_matched": tot_det_matched,
-            "det_recall": weighted_det_rec,
-            "crop_tp": tot_tp,
-            "crop_fp": tot_fp,
-            "crop_fn": tot_fn,
-            "crop_tn": tot_tn,
-            "crop_precision": weighted_prec,
-            "crop_recall": weighted_rec,
-            "crop_f1": weighted_f1,
-            "crop_accuracy": weighted_acc,
-            "crop_auroc": weighted_auroc,
+            "video": "OVERALL_TOTAL", "model": model_name_str, "processed_frames": frames_total,
+            "frame_proc_time_ms": proc_total, "cls_time_ms": cls_total, "total_stage_time_ms": both_total,
+            "avg_frame_proc_ms_per_batch": proc_avg, "avg_cls_ms_per_batch": cls_avg,
+            "avg_total_ms_per_batch": both_avg, "run_time_ms": run_total,
+            "gt_insect_instances": gt_insect_instances,
+            "generated_crops_with_gt_overlap": generated_crops_with_gt_overlap,
+            "generated_crops_without_gt_overlap": generated_crops_without_gt_overlap,
+            "gt_insect_frames_evaluated": gt_frames,
+            "gt_insect_frames_with_matched_crop": matched_frames,
+            "det_recall": det_recall, "crop_tp": tp, "crop_fp": fp, "crop_fn": fn, "crop_tn": tn,
+            "crop_precision": precision, "crop_recall": recall, "crop_f1": f1,
+            "crop_accuracy": accuracy, "crop_auroc": auroc,
         })
-        writer.writerow({
-            "video": "OVERALL_NO_WEIGHT",
-            "model": model_name_str,
-            "avg_batch_infer_ms": round(no_weight_batch_ms, 3) if no_weight_batch_ms is not None else "",
-            "infer_fps": round(no_weight_inf_fps, 2) if no_weight_inf_fps is not None else "",
-            "stream_fps": round(no_weight_str_fps, 2) if no_weight_str_fps is not None else "",
-            "stage1_precision": no_weight_s1_prec,
-            "stage1_recall": no_weight_s1_rec,
-            "det_recall": no_weight_det_rec,
-            "crop_precision": no_weight_prec,
-            "crop_recall": no_weight_rec,
-            "crop_f1": no_weight_f1,
-            "crop_accuracy": no_weight_acc,
-            "crop_auroc": no_weight_auroc,
-        })
-
     print(f"Saved multi-video summary CSV -> {output_csv}\n")
-
 
 if __name__ == "__main__":
     args = parse_args()
-    model_name: Path = args.model
     rgb_crop: bool = args.rgb_crop
+    model_name: Path = DEFAULT_CLS_MODEL_NAME if rgb_crop else DEFAULT_GRAY_CLS_MODEL_NAME
     items = discover_video_items(all_video=args.all_video, no_seg=args.no_seg)
 
-    hq_modes = (args.hq_crop,) if args.single_run else (True, False)
+    high_quality_crop: bool = args.hq_crop
+    run_tag = "hq1" if high_quality_crop else "hq0"
     completed_runs: list[tuple[bool, str, list[dict], Path]] = []
 
-    for high_quality_crop in hq_modes:
-        run_tag = "hq1" if high_quality_crop else "hq0"
+    if True:
         mode_desc = "Full Video (--no-seg)" if args.no_seg else "Segments Only"
         print("\n" + "*" * 80)
         print(
@@ -1234,7 +1167,12 @@ if __name__ == "__main__":
                 else:
                     timing_stats = {}
 
-            s1_stats = run_stage1(video_path, gt_path, evaluated_raw_frames=evaluated_raw_frames)
+            s1_stats = run_stage1(
+                video_path,
+                gt_path,
+                evaluated_raw_frames=evaluated_raw_frames,
+                high_quality_crop=high_quality_crop,
+            )
             s2_stats = run_stage2(
                 video_path,
                 gt_path,
@@ -1251,11 +1189,6 @@ if __name__ == "__main__":
 
         summary_csv_path = BASE_OUTPUT_DIR / f"All_Videos_Evaluation_Summary_{run_tag}.csv"
         completed_runs.append((high_quality_crop, run_tag, all_results, summary_csv_path))
-
-    if len(completed_runs) > 1:
-        print("\n" + "#" * 160)
-        print("FINAL SIDE-BY-SIDE SUMMARY TABLES (FULL CROP vs. DOWNSCALED CROP)")
-        print("#" * 160)
 
     for high_quality_crop, run_tag, all_results, summary_csv_path in completed_runs:
         mode_label = (

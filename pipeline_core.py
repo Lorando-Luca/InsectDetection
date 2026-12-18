@@ -15,10 +15,10 @@ HIGH_COVERAGE_PCT = 20.0
 
 DEFAULT_BLUR_SIZE = 5
 DEFAULT_DOWNSCALE_RATIO = 0.75
-LOW_MODE_THRESHOLD = 40
-NORMAL_MODE_THRESHOLD = 75
-HIGH_MODE_THRESHOLD = 75
-DEFAULT_THRESHOLD = LOW_MODE_THRESHOLD
+LOW_MOV_THRESHOLD = 40
+NORMAL_MOV_THRESHOLD = 75
+HIGH_MOV_THRESHOLD = 75
+DEFAULT_MOV_THRESHOLD = LOW_MOV_THRESHOLD
 
 LOW_ERODE_SIZE = 0
 NORMAL_ERODE_SIZE = 5
@@ -100,12 +100,12 @@ def _cluster_centroids_vectorized(centroids_xy, stats_arr, merge_dist):
         x, y, w, h, _ = stats_arr[0]
         return [(int(centroids_xy[0, 0]), int(centroids_xy[0, 1]), int(x), int(y), int(x + w), int(y + h))]
 
-    # Vectorized pairwise Euclidean distance check: (N, N) boolean adjacency matrix
+    # Vectorized pairwise Euclidean distance check: (N, N) boolean adjacency matrix.
     dx = centroids_xy[:, 0:1] - centroids_xy[:, 0:1].T
     dy = centroids_xy[:, 1:2] - centroids_xy[:, 1:2].T
     adj = (np.abs(dx) < merge_dist) & (np.abs(dy) < merge_dist) & (np.hypot(dx, dy) < merge_dist)
 
-    # Find connected clusters in the adjacency graph (order-independent)
+    # Find connected clusters in the adjacency graph (order-independent).
     visited = np.zeros(n, dtype=bool)
     merged_groups = []
 
@@ -117,7 +117,7 @@ def _cluster_centroids_vectorized(centroids_xy, stats_arr, merge_dist):
     for i in range(n):
         if visited[i]:
             continue
-        # BFS over adjacency rows to collect all transitively connected centroids
+        # BFS over adjacency rows to collect all transitively connected centroids.
         cluster = [i]
         visited[i] = True
         head = 0
@@ -129,7 +129,8 @@ def _cluster_centroids_vectorized(centroids_xy, stats_arr, merge_dist):
                 visited[neighbors] = True
                 cluster.extend(neighbors.tolist())
 
-        idx = np.array(cluster, dtype=np.intp)
+        # Compute cluster centroid and outer bounding box.
+        idx = np.asarray(cluster, dtype=np.intp)
         mcx = int(np.round(centroids_xy[idx, 0].mean()))
         mcy = int(np.round(centroids_xy[idx, 1].mean()))
         merged_groups.append((
@@ -162,6 +163,7 @@ def op_cluster_and_box_mask(
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
     height, width = binary_mask.shape[:2]
 
+    # Label 0 is background; <= 1 means no foreground components exist.
     if num_labels <= 1:
         if debug:
             debug_mask = cv2.cvtColor(binary_mask, cv2.COLOR_GRAY2BGR)
@@ -170,50 +172,54 @@ def op_cluster_and_box_mask(
             return np.zeros((height, width), dtype=np.uint8), debug_mask, []
         return None, None, []
 
-    # Vectorized area filtering (skip background label 0)
+    # Vectorized area filtering (skip background label 0).
     fg_stats = stats[1:]
-    fg_centroids = centroids[1:]
     valid_mask = fg_stats[:, cv2.CC_STAT_AREA] >= min_area
+    if not np.any(valid_mask):
+        if debug:
+            debug_mask = cv2.cvtColor(binary_mask, cv2.COLOR_GRAY2BGR)
+            label = f"Dilate: {dilate_size} | Area: {min_area} | Centroid: 0 -> 0"
+            cv2.putText(debug_mask, label, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            return np.zeros((height, width), dtype=np.uint8), debug_mask, []
+        return None, None, []
 
     valid_stats = fg_stats[valid_mask]
-    valid_centroids = fg_centroids[valid_mask]
-
+    valid_centroids = centroids[1:][valid_mask]
     merged_groups = _cluster_centroids_vectorized(valid_centroids, valid_stats, merge_dist)
 
+    # Expand boxes smaller than min_box_size around their center and clamp to frame bounds.
     bboxes = []
+    half_min = min_box_size // 2
     for (_, _, x1, y1, x2, y2) in merged_groups:
-        bw = x2 - x1
-        bh = y2 - y1
+        if (x2 - x1) < min_box_size:
+            cx = (x1 + x2) // 2
+            x1, x2 = cx - half_min, cx + (min_box_size - half_min)
+        if (y2 - y1) < min_box_size:
+            cy = (y1 + y2) // 2
+            y1, y2 = cy - half_min, cy + (min_box_size - half_min)
 
-        if bw < min_box_size:
-            diff = min_box_size - bw
-            x1 = max(0, x1 - diff // 2)
-            bw = min_box_size
-        if bh < min_box_size:
-            diff = min_box_size - bh
-            y1 = max(0, y1 - diff // 2)
-            bh = min_box_size
-
-        startX = max(0, x1)
-        startY = max(0, y1)
-        endX = min(width, x1 + bw)
-        endY = min(height, y1 + bh)
+        startX = max(0, min(width, int(x1)))
+        startY = max(0, min(height, int(y1)))
+        endX = max(startX, min(width, int(x2)))
+        endY = max(startY, min(height, int(y2)))
         bboxes.append((startX, startY, endX, endY))
 
     if not debug:
         return None, None, bboxes
 
-    # Build visual debug overlays only when requested
+    # Allocate and populate debug visualizations only when requested.
     debug_mask = cv2.cvtColor(binary_mask, cv2.COLOR_GRAY2BGR)
     new_mask = np.zeros((height, width), dtype=np.uint8)
 
     for (ocx, ocy) in np.round(valid_centroids).astype(int):
-        cv2.circle(debug_mask, (ocx, ocy), 5, (1, 77, 220), -1)
-        cv2.circle(debug_mask, (ocx, ocy), 6, (0, 0, 0), 1)
+        # Orange dots for pre-merge centroids.
+        cv2.circle(debug_mask, (int(ocx), int(ocy)), 5, (1, 77, 220), -1)
+        cv2.circle(debug_mask, (int(ocx), int(ocy)), 6, (0, 0, 0), 1)
 
     for (mcx, mcy, _, _, _, _), (startX, startY, endX, endY) in zip(merged_groups, bboxes):
-        cv2.circle(debug_mask, (mcx, mcy), 5, (0, 255, 0), -1)
-        cv2.circle(debug_mask, (mcx, mcy), 6, (0, 0, 0), 1)
+        # Green dots for merged centroids and filled mask boxes for final regions.
+        cv2.circle(debug_mask, (int(mcx), int(mcy)), 5, (0, 255, 0), -1)
+        cv2.circle(debug_mask, (int(mcx), int(mcy)), 6, (0, 0, 0), 1)
         cv2.rectangle(new_mask, (startX, startY), (endX, endY), 255, -1)
 
     label = f"Dilate: {dilate_size} | Area: {min_area} | Centroid: {len(valid_centroids)} -> {len(merged_groups)}"
@@ -223,15 +229,17 @@ def op_cluster_and_box_mask(
 
 
 def extract_crops_from_source(source, bboxes, proc_shape, crop_size=None, return_boxes=False):
-    """Extract crops by mapping processing-space boxes onto ``source``."""
+    """Extract and resize crops by mapping processing-space boxes onto ``source``."""
     src_h, src_w = source.shape[:2]
     proc_h, proc_w = proc_shape[:2]
     scale_x = src_w / proc_w
     scale_y = src_h / proc_h
+    target_size = (crop_size, crop_size) if (crop_size is not None and crop_size > 0) else None
 
     crops = []
     crop_boxes = []
     for (startX, startY, endX, endY) in bboxes:
+        # Map box corners into source coordinates and clamp to image bounds.
         sx = max(0, int(round(startX * scale_x)))
         sy = max(0, int(round(startY * scale_y)))
         ex = min(src_w, int(round(endX * scale_x)))
@@ -241,14 +249,20 @@ def extract_crops_from_source(source, bboxes, proc_shape, crop_size=None, return
         if crop.size == 0:
             continue
 
-        if crop_size is not None and crop_size > 0:
-            interp = cv2.INTER_AREA if (crop.shape[0] > crop_size or crop.shape[1] > crop_size) else cv2.INTER_LINEAR
-            crop = cv2.resize(crop, (crop_size, crop_size), interpolation=interp)
+        # Resize only when a positive crop_size is provided.
+        if target_size is not None:
+            # Use area averaging when shrinking (reduces aliasing); bilinear otherwise.
+            interp = (
+                cv2.INTER_AREA
+                if (crop.shape[0] > crop_size or crop.shape[1] > crop_size)
+                else cv2.INTER_LINEAR
+            )
+            crop = cv2.resize(crop, target_size, interpolation=interp)
+
         crops.append(crop)
         crop_boxes.append((sx, sy, ex, ey))
 
     return (crops, crop_boxes) if return_boxes else crops
-
 
 # ==========================================
 # PRODUCTION INFERENCE FUNCTION
@@ -257,7 +271,7 @@ def process_frame(
     frame_prev, frame_curr, frame_next,
     blur_size=DEFAULT_BLUR_SIZE,
     downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
-    threshold=LOW_MODE_THRESHOLD,
+    movment_threshold=LOW_MOV_THRESHOLD,
     dilate_size=DEFAULT_DILATE_SIZE,
     min_cluster_area=MIN_CLUSTER_AREA,
     merge_dist=MERGE_DIST,
@@ -286,7 +300,7 @@ def process_frame(
 
     # 2. Motion Likelihood & Adaptive Thresholding
     likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
-    _, mask = cv2.threshold(likelihood, threshold, 255, cv2.THRESH_BINARY)
+    _, mask = cv2.threshold(likelihood, movment_threshold, 255, cv2.THRESH_BINARY)
     non_zero_count = cv2.countNonZero(mask)
 
     coverage_pct = (non_zero_count / total_target_pixels) * 100.0 if total_target_pixels > 0 else 0.0
@@ -295,10 +309,10 @@ def process_frame(
         erode_size = LOW_ERODE_SIZE
     elif coverage_pct <= max_coverage_pct:
         erode_size = NORMAL_ERODE_SIZE
-        _, mask = cv2.threshold(likelihood, NORMAL_MODE_THRESHOLD, 255, cv2.THRESH_BINARY)
+        _, mask = cv2.threshold(likelihood, NORMAL_MOV_THRESHOLD, 255, cv2.THRESH_BINARY)
     else:
         erode_size = HIGH_ERODE_SIZE
-        _, mask = cv2.threshold(likelihood, HIGH_MODE_THRESHOLD, 255, cv2.THRESH_BINARY)
+        _, mask = cv2.threshold(likelihood, HIGH_MOV_THRESHOLD, 255, cv2.THRESH_BINARY)
 
     if cv2.countNonZero(mask) == 0:
         return ([], []) if return_crop_boxes else []
@@ -400,9 +414,9 @@ def run_pipeline_test(
     high_coverage_pct=HIGH_COVERAGE_PCT,
     blur_size=DEFAULT_BLUR_SIZE,
     downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
-    low_mode_threshold=LOW_MODE_THRESHOLD,
-    normal_mode_threshold=NORMAL_MODE_THRESHOLD,
-    high_mode_threshold=HIGH_MODE_THRESHOLD,
+    low_mode_threshold=LOW_MOV_THRESHOLD,
+    normal_mode_threshold=NORMAL_MOV_THRESHOLD,
+    high_mode_threshold=HIGH_MOV_THRESHOLD,
     low_erode_size=LOW_ERODE_SIZE,
     normal_erode_size=NORMAL_ERODE_SIZE,
     high_erode_size=HIGH_ERODE_SIZE,
@@ -632,9 +646,10 @@ if __name__ == "__main__":
     BASE_TEST_DIR = "PipelineTest"
     OUTPUT_DIR = os.path.join(BASE_TEST_DIR, "PipelineTestRes")
 
+    # Clearing test folder
     setup_folder(OUTPUT_DIR)
 
-    RUN_QUICK_TEST = False  # True = quick default single test | False = full benchmark
+    RUN_QUICK_TEST = 0  # True = quick default single test | False = full benchmark
 
     if RUN_QUICK_TEST:
         default_mov = "Low_mov"
@@ -654,6 +669,7 @@ if __name__ == "__main__":
             (False, False),
         ]
 
+        # Benchmark all movement scenes across (high_quality_crop, rgb_crop) modes.
         for mov in movements:
             mov_input_dir = os.path.join(BASE_TEST_DIR, mov)
             for high_qual, rgb in combinations:
@@ -667,6 +683,7 @@ if __name__ == "__main__":
                     num_runs=100,
                 )
 
+        # Load logged per-run averages from CSV for cross-mode aggregation.
         csv_path = os.path.join(OUTPUT_DIR, "benchmark_results.csv")
         with open(csv_path, newline="") as f:
             rows = list(csv.DictReader(f))
@@ -677,6 +694,7 @@ if __name__ == "__main__":
         }
         combos = [("True", "True"), ("True", "False"), ("False", "True"), ("False", "False")]
 
+        # Compute mean latency across available modes and rank fastest first.
         table_rows = []
         for hq, rgb in combos:
             low_t = lookup.get(("LOW", hq, rgb))
@@ -688,6 +706,7 @@ if __name__ == "__main__":
 
         table_rows.sort(key=lambda x: x[0])
 
+        # Print comparison table sorted by overall average latency.
         print("\n| High Quality Crop | RGB Crop | Low Mode (ms) | Normal Mode (ms) | High Mode (ms) | Avg (ms) |")
         print("| :---: | :---: | :---: | :---: | :---: | :---: |")
         for avg_t, hq, rgb, low_t, norm_t, high_t in table_rows:
